@@ -38,13 +38,15 @@ def make_stage():
 class StageTestEngine(bpy.types.HydraRenderEngine):
     bl_idname = "HYDRA_STAGE_TEST"
     bl_label = "Hydra Stage Test"
-    bl_use_gpu_context = True
-    bl_delegate_id = "HdStormRendererPlugin"
+    # HYDRA_STAGE_TEST_ADDON=<add-on> HYDRA_STAGE_TEST_DELEGATE=<plugin id>: another render delegate, registered by
+    # an add-on (Hydra Cycles: hdcycles_blender, HdCyclesPlugin); such delegates render without Blender's GPU context.
+    bl_delegate_id = os.environ.get("HYDRA_STAGE_TEST_DELEGATE", "HdStormRendererPlugin")
+    bl_use_gpu_context = bl_delegate_id == "HdStormRendererPlugin"
 
     case = {}
 
     def get_render_settings(self, engine_type):
-        return {"aovToken:Combined": "color"}
+        return {"aovToken:Combined": "color", "samples": 16}
 
     def update(self, data, depsgraph):
         super().update(data, depsgraph)
@@ -87,6 +89,9 @@ def centre(**case):
 
 def main():
     assert "stage" in _bpy_hydra.features
+    if os.environ.get("HYDRA_STAGE_TEST_ADDON"):
+        import addon_utils
+        addon_utils.enable(os.environ["HYDRA_STAGE_TEST_ADDON"])
     bpy.utils.register_class(StageTestEngine)
     scene = bpy.context.scene
     scene.render.engine = "HYDRA_STAGE_TEST"
