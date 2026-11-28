@@ -12,6 +12,7 @@
 #include <pxr/imaging/hdsi/extComputationPrimvarPruningSceneIndex.h>
 #include <pxr/imaging/hgi/tokens.h>
 #include <pxr/usd/usdGeom/tokens.h>
+#include <pxr/usd/usdUtils/stageCache.h>
 #include <pxr/usdImaging/usdImaging/flattenedDataSourceProviders.h>
 #include <pxr/usdImaging/usdImaging/materialBindingsResolvingSceneIndex.h>
 
@@ -110,7 +111,19 @@ void Engine::sync(Depsgraph *depsgraph, bContext *context)
 
   const bool use_materialx = bl_engine_->type->flag & RE_USE_MATERIALX;
 
-  if (scene_->hydra.export_method == SCE_HYDRA_EXPORT_HYDRA) {
+  /* USDNODES: kept stages follow the scene's frame and take their edits; alone unless the add-on
+   * asked for Blender's scene beside them. */
+  for (auto &item : stages_) {
+    item.second->set_scene_time(double(scene_->r.cfra) + double(scene_->r.subframe));
+    item.second->apply_pending_updates();
+  }
+  if (!show_blender_scene_) {
+    if (hydra_scene_index_) {
+      hydra_scene_index_->clear();
+    }
+    usd_scene_delegate_.reset();
+  }
+  else if (scene_->hydra.export_method == SCE_HYDRA_EXPORT_HYDRA) {
     /* Fast path. */
     usd_scene_delegate_.reset();
 
@@ -147,6 +160,68 @@ void Engine::sync(Depsgraph *depsgraph, bContext *context)
 void Engine::set_render_setting(const std::string &key, const pxr::VtValue &val)
 {
   render_delegate_->SetRenderSetting(pxr::TfToken(key), val);
+}
+
+bool Engine::stage_set(const std::string &key,
+                       const long stage_cache_id,
+                       const pxr::GfMatrix4d *root_matrix,
+                       const bool show_blender_scene)
+{
+  /* Python's `pxr` and Blender share one USD library, so a stage an add-on put into the stage
+   * cache is the same object here. */
+  pxr::UsdStageRefPtr stage = pxr::UsdUtilsStageCache::Get().Find(
+      pxr::UsdStageCache::Id::FromLongInt(stage_cache_id));
+  if (!stage) {
+    return false;
+  }
+  auto it = stages_.find(key);
+  if (it == stages_.end() || it->second->stage() != stage) {
+    stages_.erase(key);
+    const pxr::SdfPath prefix = pxr::SdfPath::AbsoluteRootPath().AppendElementString(
+        pxr::TfMakeValidIdentifier("stage_" + key));
+    it = stages_.emplace(key, std::make_unique<StageScene>(render_index_.get(), stage, prefix))
+             .first;
+  }
+  if (root_matrix) {
+    it->second->set_root_transform(*root_matrix);
+  }
+  if (scene_) {
+    it->second->set_scene_time(double(scene_->r.cfra) + double(scene_->r.subframe));
+  }
+  show_blender_scene_ = show_blender_scene;
+  if (!show_blender_scene_) {
+    if (hydra_scene_index_) {
+      hydra_scene_index_->clear();
+    }
+    usd_scene_delegate_.reset();
+  }
+  return true;
+}
+
+void Engine::stage_remove(const std::string &key)
+{
+  stages_.erase(key);
+  if (stages_.empty()) {
+    /* Blender's scene again, from the next sync on. */
+    show_blender_scene_ = true;
+  }
+}
+
+bool Engine::stage_time(const std::string &key, const double time_code)
+{
+  auto it = stages_.find(key);
+  if (it == stages_.end()) {
+    return false;
+  }
+  it->second->set_time(time_code);
+  return true;
+}
+
+void Engine::stages_apply_pending_updates()
+{
+  for (auto &item : stages_) {
+    item.second->apply_pending_updates();
+  }
 }
 
 float Engine::renderer_percent_done()

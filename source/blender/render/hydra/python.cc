@@ -202,6 +202,78 @@ static PyObject *engine_set_render_setting_func(PyObject * /*self*/, PyObject *a
   Py_RETURN_NONE;
 }
 
+/* USDNODES: a stage kept by an add-on in this engine's render index (plan 29 › A). The add-on
+ * passes the id of the stage in USD's stage cache:
+ * `pxr.UsdUtils.StageCache.Get().Insert(stage).ToLongInt()`; the engine keeps the stage alive. */
+static PyObject *engine_stage_set_func(PyObject * /*self*/, PyObject *args, PyObject *kwds)
+{
+  static const char *keywords[] = {
+      "engine", "key", "stage_cache_id", "root_matrix", "show_blender_scene", nullptr};
+  PyObject *pyengine, *pymatrix = Py_None;
+  char *key;
+  long stage_cache_id;
+  int show_blender_scene = 0;
+  if (!PyArg_ParseTupleAndKeywords(args,
+                                   kwds,
+                                   "Osl|$Op:engine_stage_set",
+                                   const_cast<char **>(keywords),
+                                   &pyengine,
+                                   &key,
+                                   &stage_cache_id,
+                                   &pymatrix,
+                                   &show_blender_scene))
+  {
+    return nullptr;
+  }
+
+  /* 16 numbers in USD's order (row vectors: the translation is the last row). */
+  pxr::GfMatrix4d matrix(1.0);
+  if (pymatrix != Py_None) {
+    double values[4][4];
+    if (PyC_AsArray(values, sizeof(double), pymatrix, 16, &PyFloat_Type, "root_matrix") == -1) {
+      return nullptr;
+    }
+    matrix.Set(values);
+  }
+
+  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  if (!engine->stage_set(
+          key, stage_cache_id, (pymatrix != Py_None) ? &matrix : nullptr, show_blender_scene != 0))
+  {
+    PyErr_Format(PyExc_ValueError,
+                 "engine_stage_set: no stage with id %ld in pxr.UsdUtils.StageCache",
+                 stage_cache_id);
+    return nullptr;
+  }
+  Py_RETURN_NONE;
+}
+
+static PyObject *engine_stage_remove_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  char *key;
+  if (!PyArg_ParseTuple(args, "Os:engine_stage_remove", &pyengine, &key)) {
+    return nullptr;
+  }
+  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_remove(key);
+  Py_RETURN_NONE;
+}
+
+static PyObject *engine_stage_time_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  char *key;
+  double time_code;
+  if (!PyArg_ParseTuple(args, "Osd:engine_stage_time", &pyengine, &key, &time_code)) {
+    return nullptr;
+  }
+  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_time(key, time_code)) {
+    PyErr_Format(PyExc_KeyError, "engine_stage_time: no stage '%s'", key);
+    return nullptr;
+  }
+  Py_RETURN_NONE;
+}
+
 static PyObject *cache_or_get_image_file_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pycontext, *pyimage;
@@ -230,6 +302,12 @@ static PyMethodDef methods[] = {
     {"engine_render", engine_render_func, METH_VARARGS, ""},
     {"engine_view_draw", engine_view_draw_func, METH_VARARGS, ""},
     {"engine_set_render_setting", engine_set_render_setting_func, METH_VARARGS, ""},
+    {"engine_stage_set",
+     reinterpret_cast<PyCFunction>(engine_stage_set_func),
+     METH_VARARGS | METH_KEYWORDS,
+     ""},
+    {"engine_stage_remove", engine_stage_remove_func, METH_VARARGS, ""},
+    {"engine_stage_time", engine_stage_time_func, METH_VARARGS, ""},
 
     {"cache_or_get_image_file", cache_or_get_image_file_func, METH_VARARGS, ""},
 
@@ -260,6 +338,11 @@ PyObject *BPyInit_hydra()
    * ask `"name" in _bpy_hydra.features` instead of checking versions; official Blender has no such
    * attribute. A name is added by the commit that adds the feature. */
   PyObject *features = PyFrozenSet_New(nullptr);
+  for (const char *name : {"stage"}) {
+    PyObject *item = PyUnicode_FromString(name);
+    PySet_Add(features, item);
+    Py_DECREF(item);
+  }
   PyModule_AddObject(mod, "features", features);
 
   return mod;

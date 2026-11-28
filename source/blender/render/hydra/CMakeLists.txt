@@ -88,6 +88,7 @@ set(SRC
   preview_engine.cc
   python.cc
   render_task_delegate.cc
+  stage_scene.cc
   viewport_engine.cc
 
   camera.hh
@@ -97,6 +98,7 @@ set(SRC
   preview_engine.hh
   render_task_delegate.hh
   settings.hh
+  stage_scene.hh
   viewport_engine.hh
 )
 
