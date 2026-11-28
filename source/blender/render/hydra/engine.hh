@@ -5,6 +5,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 
@@ -12,6 +13,7 @@
 #include <pxr/imaging/hd/engine.h>
 #include <pxr/imaging/hd/pluginRenderDelegateUniqueHandle.h>
 #include <pxr/imaging/hd/retainedSceneIndex.h>
+#include <pxr/imaging/hdx/selectionTracker.h>
 #include <pxr/imaging/hgi/hgi.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImaging/delegate.h>
@@ -62,6 +64,11 @@ class Engine {
   std::unique_ptr<LightTasksDelegate> light_tasks_delegate_;
   /* USDNODES: Storm's pick task (plan 29 › C); null for other render delegates. */
   std::unique_ptr<PickTaskDelegate> pick_task_delegate_;
+  /* USDNODES: Storm's selection highlight (plan 29 › C): the task runs while a stage has selected
+   * prims. */
+  pxr::HdxSelectionTrackerSharedPtr selection_tracker_;
+  pxr::SdfPath selection_task_id_;
+  std::set<std::string> stages_with_selection_;
   std::unique_ptr<pxr::HdEngine> engine_;
 
   /* USDNODES: stages kept by an add-on, by its key (plan 29 › A). Declared after the render index:
@@ -87,6 +94,11 @@ class Engine {
                  bool show_blender_scene);
   void stage_remove(const std::string &key);
   bool stage_time(const std::string &key, double time_code);
+
+  /* USDNODES: the prims of a kept stage the renderer highlights (plan 29 › C), by their paths in
+   * the stage; false when there is no stage with this key. Storm only: other render delegates
+   * ignore it. */
+  bool selection_set(const std::string &key, const pxr::SdfPathVector &paths);
 
   /* USDNODES: what is under a pixel (plan 29 › C). `view` and `projection` are the camera's
    * (OpenGL conventions, as USD's matrices: row vectors), `x` / `y` the pixel from the lower left

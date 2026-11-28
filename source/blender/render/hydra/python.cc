@@ -308,6 +308,39 @@ static PyObject *engine_pick_func(PyObject * /*self*/, PyObject *args)
                        result.render_path.c_str());
 }
 
+/* USDNODES: the prims of a kept stage the renderer highlights (plan 29 › C): a sequence of their
+ * paths in the stage, empty for none. */
+static PyObject *engine_selection_set_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine, *pypaths;
+  char *key;
+  if (!PyArg_ParseTuple(args, "OsO:engine_selection_set", &pyengine, &key, &pypaths)) {
+    return nullptr;
+  }
+  PyObject *sequence = PySequence_Fast(pypaths, "engine_selection_set: paths must be a sequence");
+  if (sequence == nullptr) {
+    return nullptr;
+  }
+  pxr::SdfPathVector paths;
+  for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(sequence); i++) {
+    const char *text = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(sequence, i));
+    if (text == nullptr || !pxr::SdfPath::IsValidPathString(text)) {
+      Py_DECREF(sequence);
+      if (!PyErr_Occurred()) {
+        PyErr_Format(PyExc_ValueError, "engine_selection_set: '%s' is not a prim path", text);
+      }
+      return nullptr;
+    }
+    paths.push_back(pxr::SdfPath(text));
+  }
+  Py_DECREF(sequence);
+  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->selection_set(key, paths)) {
+    PyErr_Format(PyExc_KeyError, "engine_selection_set: no stage '%s'", key);
+    return nullptr;
+  }
+  Py_RETURN_NONE;
+}
+
 static PyObject *cache_or_get_image_file_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pycontext, *pyimage;
@@ -343,6 +376,7 @@ static PyMethodDef methods[] = {
     {"engine_stage_remove", engine_stage_remove_func, METH_VARARGS, ""},
     {"engine_stage_time", engine_stage_time_func, METH_VARARGS, ""},
     {"engine_pick", engine_pick_func, METH_VARARGS, ""},
+    {"engine_selection_set", engine_selection_set_func, METH_VARARGS, ""},
 
     {"cache_or_get_image_file", cache_or_get_image_file_func, METH_VARARGS, ""},
 
@@ -373,7 +407,7 @@ PyObject *BPyInit_hydra()
    * ask `"name" in _bpy_hydra.features` instead of checking versions; official Blender has no such
    * attribute. A name is added by the commit that adds the feature. */
   PyObject *features = PyFrozenSet_New(nullptr);
-  for (const char *name : {"stage", "viewport_depth", "pick"}) {
+  for (const char *name : {"stage", "viewport_depth", "pick", "selection"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
