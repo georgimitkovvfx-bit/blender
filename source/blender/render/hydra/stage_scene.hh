@@ -13,6 +13,7 @@
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImaging/rootOverridesSceneIndex.h>
+#include <pxr/usdImaging/usdImaging/selectionSceneIndex.h>
 #include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
 
 namespace blender::render::hydra {
@@ -24,6 +25,7 @@ class StageScene {
   pxr::SdfPath prefix_;
   pxr::UsdImagingStageSceneIndexRefPtr stage_scene_index_;
   pxr::UsdImagingRootOverridesSceneIndexRefPtr root_overrides_;
+  pxr::UsdImagingSelectionSceneIndexRefPtr selection_scene_index_;
   pxr::HdSceneIndexBaseRefPtr final_scene_index_;
   bool time_is_set_ = false;
 
@@ -51,6 +53,9 @@ class StageScene {
   /** A time code set by the add-on; until then the scene's frame is used (#set_scene_time). */
   void set_time(double time_code);
   void set_scene_time(double time_code);
+
+  /** The prims the renderer highlights (their paths in the stage); none clears it. */
+  void set_selection(const pxr::SdfPathVector &paths);
 
   /** UsdImaging queues the stage's change notices: this applies them, before each render. */
   void apply_pending_updates();

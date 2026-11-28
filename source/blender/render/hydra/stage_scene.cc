@@ -23,6 +23,7 @@ StageScene::StageScene(pxr::HdRenderIndex *render_index,
   };
   const pxr::UsdImagingSceneIndices indices = pxr::UsdImagingCreateSceneIndices(info);
   stage_scene_index_ = indices.stageSceneIndex;
+  selection_scene_index_ = indices.selectionSceneIndex;
   final_scene_index_ = indices.finalSceneIndex;
   /* Prefixed, so that several stages and Blender's own scene never share a path. */
   render_index_->InsertSceneIndex(final_scene_index_, prefix_);
@@ -50,6 +51,17 @@ void StageScene::set_scene_time(const double time_code)
 {
   if (!time_is_set_) {
     stage_scene_index_->SetTime(pxr::UsdTimeCode(time_code));
+  }
+}
+
+void StageScene::set_selection(const pxr::SdfPathVector &paths)
+{
+  if (!selection_scene_index_) {
+    return;
+  }
+  selection_scene_index_->ClearSelection();
+  for (const pxr::SdfPath &path : paths) {
+    selection_scene_index_->AddSelection(path);
   }
 }
 

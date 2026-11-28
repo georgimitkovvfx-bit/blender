@@ -9,7 +9,12 @@
 #include <pxr/imaging/hd/flatteningSceneIndex.h>
 #include <pxr/imaging/hd/rendererPluginRegistry.h>
 #include <pxr/imaging/hdSt/renderDelegate.h>
+#include <pxr/imaging/hd/legacyTaskFactory.h>
+#include <pxr/imaging/hd/legacyTaskSchema.h>
+#include <pxr/imaging/hd/retainedDataSource.h>
 #include <pxr/imaging/hdsi/extComputationPrimvarPruningSceneIndex.h>
+#include <pxr/imaging/hdx/selectionTask.h>
+#include <pxr/imaging/hdx/tokens.h>
 #include <pxr/imaging/hgi/tokens.h>
 #include <pxr/usd/usdGeom/tokens.h>
 #include <pxr/usd/usdUtils/stageCache.h>
@@ -105,6 +110,34 @@ Engine::Engine(RenderEngine *bl_engine, const std::string &render_delegate_name)
   }
 
   engine_ = std::make_unique<pxr::HdEngine>();
+
+  if (pick_task_delegate_) {
+    /* USDNODES: Storm's selection highlight. The task hands the render task the selected prims of
+     * the scene indices (kept stages mark theirs, #selection_set), which Storm tints. */
+    pxr::HdxSelectionTaskParams params;
+    params.enableSelectionHighlight = true;
+    params.enableLocateHighlight = false;
+    params.occludedSelectionOpacity = 0.5f;
+    /* Blender's selection orange; its alpha is how much of it covers the surface. */
+    params.selectionColor = pxr::GfVec4f(1.0f, 0.6f, 0.15f, 0.5f);
+    params.locateColor = pxr::GfVec4f(0.0f);
+    selection_task_id_ = pxr::SdfPath::AbsoluteRootPath().AppendElementString("selectionTask");
+    pxr::HdContainerDataSourceHandle task_ds =
+        pxr::HdLegacyTaskSchema::Builder()
+            .SetFactory(
+                pxr::HdRetainedTypedSampledDataSource<pxr::HdLegacyTaskFactorySharedPtr>::New(
+                    pxr::HdMakeLegacyTaskFactory<pxr::HdxSelectionTask>()))
+            .SetParameters(
+                pxr::HdRetainedTypedSampledDataSource<pxr::HdxSelectionTaskParams>::New(params))
+            .Build();
+    task_scene_index_->AddPrims({{selection_task_id_,
+                                  pxr::HdPrimTypeTokens->task,
+                                  pxr::HdRetainedContainerDataSource::New(
+                                      pxr::HdLegacyTaskSchema::GetSchemaToken(), task_ds)}});
+    selection_tracker_ = std::make_shared<pxr::HdxSelectionTracker>();
+    engine_->SetTaskContextData(pxr::HdxTokens->selectionState,
+                                pxr::VtValue(selection_tracker_));
+  }
 }
 
 void Engine::sync(Depsgraph *depsgraph, bContext *context)
@@ -205,6 +238,7 @@ bool Engine::stage_set(const std::string &key,
 void Engine::stage_remove(const std::string &key)
 {
   stages_.erase(key);
+  stages_with_selection_.erase(key);
   if (stages_.empty()) {
     /* Blender's scene again, from the next sync on. */
     show_blender_scene_ = true;
@@ -218,6 +252,22 @@ bool Engine::stage_time(const std::string &key, const double time_code)
     return false;
   }
   it->second->set_time(time_code);
+  return true;
+}
+
+bool Engine::selection_set(const std::string &key, const pxr::SdfPathVector &paths)
+{
+  auto it = stages_.find(key);
+  if (it == stages_.end()) {
+    return false;
+  }
+  it->second->set_selection(paths);
+  if (paths.empty()) {
+    stages_with_selection_.erase(key);
+  }
+  else {
+    stages_with_selection_.insert(key);
+  }
   return true;
 }
 
@@ -301,6 +351,9 @@ pxr::HdTaskSharedPtrVector Engine::tasks()
 #endif
     }
     res.push_back(light_tasks_delegate_->simple_task());
+  }
+  if (selection_tracker_ && !stages_with_selection_.empty()) {
+    res.push_back(render_index_->GetTask(selection_task_id_));
   }
   res.push_back(render_task_delegate_->task());
   return res;
