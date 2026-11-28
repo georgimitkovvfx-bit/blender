@@ -39,6 +39,12 @@ class StageScene {
     return stage_;
   }
 
+  /** Where the stage's prims are in the render index. */
+  const pxr::SdfPath &prefix() const
+  {
+    return prefix_;
+  }
+
   /** Applied above the stage's root: the host's up axis and units. */
   void set_root_transform(const pxr::GfMatrix4d &matrix);
 
