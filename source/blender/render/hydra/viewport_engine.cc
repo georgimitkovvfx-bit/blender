@@ -23,11 +23,14 @@
 #include "BKE_context.hh"
 
 #include "GPU_matrix.hh"
+#include "GPU_shader.hh"
 #include "GPU_texture.hh"
 
 #include "DEG_depsgraph_query.hh"
 
 #include "RE_engine.h"
+
+#include "gpu_shader_create_info.hh"
 
 namespace blender::render::hydra {
 
@@ -115,7 +118,84 @@ DrawTexture::~DrawTexture()
   if (texture_) {
     GPU_texture_free(texture_);
   }
+  if (depth_texture_) {
+    GPU_texture_free(depth_texture_);
+  }
   GPU_batch_discard(batch_);
+}
+
+/* USDNODES: the image with its depth (plan 29 › B). Made from source text like a Python shader, so
+ * that no file outside this folder is touched. Null when it does not compile: colour only then. */
+static gpu::Shader *composite_shader()
+{
+  static gpu::Shader *shader = nullptr;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    using namespace gpu::shader;
+    static StageInterfaceInfo interface("hydra_viewport_composite_iface", "");
+    interface.smooth(Type::float2_t, "uv");
+    /* The name the run-time path declares the resources of. */
+    ShaderCreateInfo info("pyGPU_Shader");
+    info.vertex_in(0, Type::float2_t, "pos");
+    info.vertex_in(1, Type::float2_t, "texCoord");
+    info.vertex_out(interface);
+    info.push_constant(Type::float4x4_t, "ModelViewProjectionMatrix");
+    info.sampler(0, ImageType::Float2D, "image");
+    info.sampler(1, ImageType::Float2D, "depth_image");
+    info.fragment_out(0, Type::float4_t, "fragColor");
+    info.depth_write(DepthWrite::ANY);
+    info.vertex_source("gpu_shader_python_base.glsl");
+    info.vertex_source_generated =
+        "void main() { uv = texCoord; gl_Position = ModelViewProjectionMatrix * vec4(pos, 0.0, "
+        "1.0); }";
+    info.fragment_source("gpu_shader_python_base.glsl");
+    info.fragment_source_generated =
+        "void main() { fragColor = texture(image, uv); gl_FragDepth = texture(depth_image, uv).r; "
+        "}";
+    shader = GPU_shader_create_from_info_python(
+        reinterpret_cast<const GPUShaderCreateInfo *>(&info));
+  }
+  return shader;
+}
+
+gpu::Texture *DrawTexture::create_depth_from_buffer(pxr::HdRenderBuffer *buffer)
+{
+  if (buffer == nullptr || buffer->GetFormat() != pxr::HdFormat::HdFormatFloat32) {
+    return nullptr;
+  }
+  if (depth_texture_ && (GPU_texture_width(depth_texture_) != buffer->GetWidth() ||
+                         GPU_texture_height(depth_texture_) != buffer->GetHeight()))
+  {
+    GPU_texture_free(depth_texture_);
+    depth_texture_ = nullptr;
+  }
+  if (depth_texture_ == nullptr) {
+    depth_texture_ = GPU_texture_create_2d("tex_hydra_render_viewport_depth",
+                                           buffer->GetWidth(),
+                                           buffer->GetHeight(),
+                                           1,
+                                           gpu::TextureFormat::SFLOAT_32,
+                                           GPU_TEXTURE_USAGE_GENERAL,
+                                           nullptr);
+  }
+  void *data = buffer->Map();
+  GPU_texture_update(depth_texture_, GPU_DATA_FLOAT, data);
+  buffer->Unmap();
+  return depth_texture_;
+}
+
+void DrawTexture::draw_with_depth(const pxr::GfVec4d &viewport,
+                                  gpu::Texture *color,
+                                  gpu::Texture *depth)
+{
+  gpu::Shader *shader = composite_shader();
+  GPU_shader_bind(shader);
+  const int depth_slot = GPU_shader_get_sampler_binding(shader, "depth_image");
+  GPU_texture_bind(depth, depth_slot);
+  GPU_shader_uniform_1i(shader, "depth_image", depth_slot);
+  draw(shader, viewport, color);
+  GPU_texture_unbind(depth);
 }
 
 void DrawTexture::create_from_buffer(pxr::HdRenderBuffer *buffer)
@@ -211,8 +291,6 @@ void ViewportEngine::render()
   render_task_delegate_->unbind();
 
   GPU_framebuffer_bind(view_framebuffer);
-  gpu::Shader *shader = GPU_shader_get_builtin_shader(GPU_SHADER_3D_IMAGE);
-  GPU_shader_bind(shader);
 
   pxr::GfVec4d draw_viewport(view_settings.border[0],
                              view_settings.border[1],
@@ -220,13 +298,31 @@ void ViewportEngine::render()
                              view_settings.border[3]);
   GPURenderTaskDelegate *gpu_task = dynamic_cast<GPURenderTaskDelegate *>(
       render_task_delegate_.get());
+  gpu::Texture *color = nullptr;
+  gpu::Texture *depth = nullptr;
+  /* USDNODES: an engine with `bl_write_viewport_depth` gets the renderer's depth too (the draw
+   * manager has depth writing on for it): overlays are hidden behind the image's geometry. */
+  const bool write_depth = (bl_engine_->type->flag & RE_WRITE_VIEWPORT_DEPTH) &&
+                           composite_shader() != nullptr;
   if (gpu_task) {
-    draw_texture_.draw(shader, draw_viewport, gpu_task->get_aov_texture(pxr::HdAovTokens->color));
+    color = gpu_task->get_aov_texture(pxr::HdAovTokens->color);
+    depth = write_depth ? gpu_task->get_aov_texture(pxr::HdAovTokens->depth) : nullptr;
   }
   else {
     draw_texture_.create_from_buffer(
         render_task_delegate_->get_aov_buffer(pxr::HdAovTokens->color));
-    draw_texture_.draw(shader, draw_viewport);
+    color = draw_texture_.texture();
+    depth = write_depth ? draw_texture_.create_depth_from_buffer(
+                              render_task_delegate_->get_aov_buffer(pxr::HdAovTokens->depth)) :
+                          nullptr;
+  }
+  if (depth) {
+    draw_texture_.draw_with_depth(draw_viewport, color, depth);
+  }
+  else {
+    gpu::Shader *shader = GPU_shader_get_builtin_shader(GPU_SHADER_3D_IMAGE);
+    GPU_shader_bind(shader);
+    draw_texture_.draw(shader, draw_viewport, color);
   }
 
   GPU_shader_unbind();
