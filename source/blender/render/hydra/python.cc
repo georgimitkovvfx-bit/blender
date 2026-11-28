@@ -255,6 +255,13 @@ PyObject *BPyInit_hydra();
 PyObject *BPyInit_hydra()
 {
   PyObject *mod = PyModule_Create(&render::hydra::module);
+
+  /* USDNODES: the native USD features of this build, by name (USD Nodes plan 29, ADR 0085). Add-ons
+   * ask `"name" in _bpy_hydra.features` instead of checking versions; official Blender has no such
+   * attribute. A name is added by the commit that adds the feature. */
+  PyObject *features = PyFrozenSet_New(nullptr);
+  PyModule_AddObject(mod, "features", features);
+
   return mod;
 }
 
