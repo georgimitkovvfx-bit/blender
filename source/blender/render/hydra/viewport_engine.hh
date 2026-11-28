@@ -17,6 +17,8 @@ namespace blender::render::hydra {
 class DrawTexture {
  private:
   gpu::Texture *texture_ = nullptr;
+  /* USDNODES: the depth AOV of renderers that render into buffers (plan 29 › B). */
+  gpu::Texture *depth_texture_ = nullptr;
   gpu::Batch *batch_;
 
  public:
@@ -24,7 +26,11 @@ class DrawTexture {
   ~DrawTexture();
 
   void create_from_buffer(pxr::HdRenderBuffer *buffer);
+  /** USDNODES: the depth buffer as a texture; null when the renderer gave no float depth. */
+  gpu::Texture *create_depth_from_buffer(pxr::HdRenderBuffer *buffer);
   void draw(gpu::Shader *shader, const pxr::GfVec4d &viewport, gpu::Texture *tex = nullptr);
+  /** USDNODES: colour and window depth together, so that overlays are hidden behind the image. */
+  void draw_with_depth(const pxr::GfVec4d &viewport, gpu::Texture *color, gpu::Texture *depth);
   gpu::Texture *texture() const;
 
  private:
