@@ -1,0 +1,61 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/* USDNODES: see stage_scene.hh. */
+
+#include "stage_scene.hh"
+
+#include <pxr/usdImaging/usdImaging/sceneIndices.h>
+
+namespace blender::render::hydra {
+
+StageScene::StageScene(pxr::HdRenderIndex *render_index,
+                       const pxr::UsdStageRefPtr &stage,
+                       const pxr::SdfPath &prefix)
+    : render_index_(render_index), stage_(stage), prefix_(prefix)
+{
+  pxr::UsdImagingCreateSceneIndicesInfo info;
+  info.stage = stage_;
+  info.overridesSceneIndexCallback = [this](const pxr::HdSceneIndexBaseRefPtr &input) {
+    root_overrides_ = pxr::UsdImagingRootOverridesSceneIndex::New(input);
+    return pxr::HdSceneIndexBaseRefPtr(root_overrides_);
+  };
+  const pxr::UsdImagingSceneIndices indices = pxr::UsdImagingCreateSceneIndices(info);
+  stage_scene_index_ = indices.stageSceneIndex;
+  final_scene_index_ = indices.finalSceneIndex;
+  /* Prefixed, so that several stages and Blender's own scene never share a path. */
+  render_index_->InsertSceneIndex(final_scene_index_, prefix_);
+}
+
+StageScene::~StageScene()
+{
+  render_index_->RemoveSceneIndex(final_scene_index_);
+}
+
+void StageScene::set_root_transform(const pxr::GfMatrix4d &matrix)
+{
+  if (root_overrides_) {
+    root_overrides_->SetRootTransform(matrix);
+  }
+}
+
+void StageScene::set_time(const double time_code)
+{
+  time_is_set_ = true;
+  stage_scene_index_->SetTime(pxr::UsdTimeCode(time_code));
+}
+
+void StageScene::set_scene_time(const double time_code)
+{
+  if (!time_is_set_) {
+    stage_scene_index_->SetTime(pxr::UsdTimeCode(time_code));
+  }
+}
+
+void StageScene::apply_pending_updates()
+{
+  stage_scene_index_->ApplyPendingUpdates();
+}
+
+}  // namespace blender::render::hydra

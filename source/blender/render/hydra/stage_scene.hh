@@ -1,0 +1,53 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#pragma once
+
+/* USDNODES: a USD stage kept by an add-on, imaged in the engine's render index (USD Nodes plan 29 ›
+ * A, ADR 0085). The stage is not exported from the depsgraph and is never rebuilt: the add-on
+ * edits it and USD's change notices update only what changed. */
+
+#include <pxr/base/gf/matrix4d.h>
+#include <pxr/imaging/hd/renderIndex.h>
+#include <pxr/imaging/hd/sceneIndex.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usdImaging/usdImaging/rootOverridesSceneIndex.h>
+#include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
+
+namespace blender::render::hydra {
+
+class StageScene {
+ private:
+  pxr::HdRenderIndex *render_index_;
+  pxr::UsdStageRefPtr stage_;
+  pxr::SdfPath prefix_;
+  pxr::UsdImagingStageSceneIndexRefPtr stage_scene_index_;
+  pxr::UsdImagingRootOverridesSceneIndexRefPtr root_overrides_;
+  pxr::HdSceneIndexBaseRefPtr final_scene_index_;
+  bool time_is_set_ = false;
+
+ public:
+  /** The stage's prims appear in the render index below `prefix`. */
+  StageScene(pxr::HdRenderIndex *render_index,
+             const pxr::UsdStageRefPtr &stage,
+             const pxr::SdfPath &prefix);
+  ~StageScene();
+
+  const pxr::UsdStageRefPtr &stage() const
+  {
+    return stage_;
+  }
+
+  /** Applied above the stage's root: the host's up axis and units. */
+  void set_root_transform(const pxr::GfMatrix4d &matrix);
+
+  /** A time code set by the add-on; until then the scene's frame is used (#set_scene_time). */
+  void set_time(double time_code);
+  void set_scene_time(double time_code);
+
+  /** UsdImaging queues the stage's change notices: this applies them, before each render. */
+  void apply_pending_updates();
+};
+
+}  // namespace blender::render::hydra

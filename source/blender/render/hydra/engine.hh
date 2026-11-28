@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -22,6 +23,7 @@
 
 #include "light_tasks_delegate.hh"
 #include "render_task_delegate.hh"
+#include "stage_scene.hh"
 
 struct CLG_LogRef;
 
@@ -59,6 +61,11 @@ class Engine {
   std::unique_ptr<LightTasksDelegate> light_tasks_delegate_;
   std::unique_ptr<pxr::HdEngine> engine_;
 
+  /* USDNODES: stages kept by an add-on, by its key (plan 29 › A). Declared after the render index:
+   * they leave it before it is freed. */
+  std::map<std::string, std::unique_ptr<StageScene>> stages_;
+  bool show_blender_scene_ = true;
+
  public:
   Engine(RenderEngine *bl_engine, const std::string &render_delegate_name);
   virtual ~Engine() = default;
@@ -68,7 +75,18 @@ class Engine {
 
   virtual void set_render_setting(const std::string &key, const pxr::VtValue &val);
 
+  /* USDNODES: a kept stage (see stage_scene.hh). `stage_set` with a key in use replaces that
+   * stage; false when the stage cache has no stage with this id. Without `show_blender_scene` only
+   * the stages are rendered. */
+  bool stage_set(const std::string &key,
+                 long stage_cache_id,
+                 const pxr::GfMatrix4d *root_matrix,
+                 bool show_blender_scene);
+  void stage_remove(const std::string &key);
+  bool stage_time(const std::string &key, double time_code);
+
  protected:
+  void stages_apply_pending_updates();
   virtual const Object *camera_object() const = 0;
 
   float renderer_percent_done();

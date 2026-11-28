@@ -199,6 +199,9 @@ void ViewportEngine::render()
   render_task_delegate_->add_aov(pxr::HdAovTokens->color);
   render_task_delegate_->add_aov(pxr::HdAovTokens->depth);
 
+  /* USDNODES: an add-on's edits of a kept stage come without a depsgraph update (no sync). */
+  stages_apply_pending_updates();
+
   gpu::FrameBuffer *view_framebuffer = GPU_framebuffer_active_get();
   render_task_delegate_->bind();
 
