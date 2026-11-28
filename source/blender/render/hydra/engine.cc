@@ -98,6 +98,10 @@ Engine::Engine(RenderEngine *bl_engine, const std::string &render_delegate_name)
         task_scene_index_,
         pxr::SdfPath::AbsoluteRootPath().AppendElementString("lightTasks"));
     light_tasks_delegate_->set_camera(free_camera_delegate_->GetCameraId());
+    pick_task_delegate_ = std::make_unique<PickTaskDelegate>(
+        render_index_.get(),
+        task_scene_index_,
+        pxr::SdfPath::AbsoluteRootPath().AppendElementString("pickTask"));
   }
 
   engine_ = std::make_unique<pxr::HdEngine>();
@@ -214,6 +218,56 @@ bool Engine::stage_time(const std::string &key, const double time_code)
     return false;
   }
   it->second->set_time(time_code);
+  return true;
+}
+
+bool Engine::pick(const pxr::GfMatrix4d &view,
+                  const pxr::GfMatrix4d &projection,
+                  const int x,
+                  const int y,
+                  const int width,
+                  const int height,
+                  PickResult &r_result)
+{
+  if (!pick_task_delegate_ || width < 1 || height < 1) {
+    return false;
+  }
+  stages_apply_pending_updates();
+
+  /* The camera narrowed to the pixel: its centre moved to the origin of the image plane, then
+   * that plane scaled so that the pick image covers a few pixels around it. */
+  const double centre_x = 2.0 * (double(x) + 0.5) / double(width) - 1.0;
+  const double centre_y = 2.0 * (double(y) + 0.5) / double(height) - 1.0;
+  const double pick_pixels = 5.0;
+  pxr::GfMatrix4d narrow(1.0);
+  narrow.SetTranslate(pxr::GfVec3d(-centre_x, -centre_y, 0.0));
+  pxr::GfMatrix4d scale(1.0);
+  scale.SetScale(pxr::GfVec3d(double(width) / pick_pixels, double(height) / pick_pixels, 1.0));
+
+  pxr::HdxPickHit hit;
+  if (!pick_task_delegate_->pick(engine_.get(), view, projection * narrow * scale, hit)) {
+    return false;
+  }
+  r_result.render_path = hit.objectId.GetString();
+  /* Storm gives 0 for a prim that is no instance. */
+  r_result.instance_index = hit.instancerId.IsEmpty() ? -1 : hit.instanceIndex;
+  r_result.depth = hit.normalizedDepth;
+  r_result.key.clear();
+  r_result.path = r_result.render_path;
+  for (const auto &item : stages_) {
+    if (hit.objectId.HasPrefix(item.second->prefix())) {
+      r_result.key = item.first;
+      /* The prim as its stage names it; an instance has no prim of its own in the render index. */
+      const pxr::SdfPath scene_path =
+          pxr::HdxPrimOriginInfo::FromPickHit(render_index_.get(), hit).GetFullPath();
+      r_result.path = scene_path.IsEmpty() ? hit.objectId
+                                                 .ReplacePrefix(item.second->prefix(),
+                                                                pxr::SdfPath::AbsoluteRootPath())
+                                                 .GetString() :
+                                             scene_path.GetString();
+      break;
+    }
+  }
   return true;
 }
 

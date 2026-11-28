@@ -22,6 +22,7 @@
 #include "hydra/usd_scene_index.hh"
 
 #include "light_tasks_delegate.hh"
+#include "pick_task_delegate.hh"
 #include "render_task_delegate.hh"
 #include "stage_scene.hh"
 
@@ -59,6 +60,8 @@ class Engine {
   pxr::HdRetainedSceneIndexRefPtr task_scene_index_;
   std::unique_ptr<RenderTaskDelegate> render_task_delegate_;
   std::unique_ptr<LightTasksDelegate> light_tasks_delegate_;
+  /* USDNODES: Storm's pick task (plan 29 › C); null for other render delegates. */
+  std::unique_ptr<PickTaskDelegate> pick_task_delegate_;
   std::unique_ptr<pxr::HdEngine> engine_;
 
   /* USDNODES: stages kept by an add-on, by its key (plan 29 › A). Declared after the render index:
@@ -84,6 +87,28 @@ class Engine {
                  bool show_blender_scene);
   void stage_remove(const std::string &key);
   bool stage_time(const std::string &key, double time_code);
+
+  /* USDNODES: what is under a pixel (plan 29 › C). `view` and `projection` are the camera's
+   * (OpenGL conventions, as USD's matrices: row vectors), `x` / `y` the pixel from the lower left
+   * of an image of `width` x `height`. */
+  struct PickResult {
+    /** The key of the kept stage, empty for a prim of Blender's own scene. */
+    std::string key;
+    /** The prim's path in its stage (an instance: its path as the stage has it). */
+    std::string path;
+    /** The path in the render index, for #selection. */
+    std::string render_path;
+    int instance_index = -1;
+    /** Window depth, 0 near to 1 far. */
+    float depth = 1.0f;
+  };
+  bool pick(const pxr::GfMatrix4d &view,
+            const pxr::GfMatrix4d &projection,
+            int x,
+            int y,
+            int width,
+            int height,
+            PickResult &r_result);
 
  protected:
   void stages_apply_pending_updates();

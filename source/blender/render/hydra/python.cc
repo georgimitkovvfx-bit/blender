@@ -274,6 +274,40 @@ static PyObject *engine_stage_time_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* USDNODES: the prim under a pixel (plan 29 › C): None, or (key, path, instance index, depth,
+ * path in the render index). The matrices are 16 numbers each in USD's order (row vectors), as
+ * `root_matrix`; `x` / `y` count from the lower left of an image of `width` x `height`. */
+static PyObject *engine_pick_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine, *pyview, *pyprojection;
+  int x, y, width, height;
+  if (!PyArg_ParseTuple(
+          args, "OOOiiii:engine_pick", &pyengine, &pyview, &pyprojection, &x, &y, &width, &height))
+  {
+    return nullptr;
+  }
+  double view[4][4], projection[4][4];
+  if (PyC_AsArray(view, sizeof(double), pyview, 16, &PyFloat_Type, "view_matrix") == -1 ||
+      PyC_AsArray(
+          projection, sizeof(double), pyprojection, 16, &PyFloat_Type, "projection_matrix") == -1)
+  {
+    return nullptr;
+  }
+
+  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine::PickResult result;
+  if (!engine->pick(pxr::GfMatrix4d(view), pxr::GfMatrix4d(projection), x, y, width, height, result))
+  {
+    Py_RETURN_NONE;
+  }
+  return Py_BuildValue("(ssifs)",
+                       result.key.c_str(),
+                       result.path.c_str(),
+                       result.instance_index,
+                       result.depth,
+                       result.render_path.c_str());
+}
+
 static PyObject *cache_or_get_image_file_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pycontext, *pyimage;
@@ -308,6 +342,7 @@ static PyMethodDef methods[] = {
      ""},
     {"engine_stage_remove", engine_stage_remove_func, METH_VARARGS, ""},
     {"engine_stage_time", engine_stage_time_func, METH_VARARGS, ""},
+    {"engine_pick", engine_pick_func, METH_VARARGS, ""},
 
     {"cache_or_get_image_file", cache_or_get_image_file_func, METH_VARARGS, ""},
 
@@ -338,7 +373,7 @@ PyObject *BPyInit_hydra()
    * ask `"name" in _bpy_hydra.features` instead of checking versions; official Blender has no such
    * attribute. A name is added by the commit that adds the feature. */
   PyObject *features = PyFrozenSet_New(nullptr);
-  for (const char *name : {"stage", "viewport_depth"}) {
+  for (const char *name : {"stage", "viewport_depth", "pick"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);

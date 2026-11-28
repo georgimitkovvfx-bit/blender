@@ -85,6 +85,7 @@ set(SRC
   engine.cc
   final_engine.cc
   light_tasks_delegate.cc
+  pick_task_delegate.cc
   preview_engine.cc
   python.cc
   render_task_delegate.cc
@@ -95,6 +96,7 @@ set(SRC
   engine.hh
   final_engine.hh
   light_tasks_delegate.hh
+  pick_task_delegate.hh
   preview_engine.hh
   render_task_delegate.hh
   settings.hh
