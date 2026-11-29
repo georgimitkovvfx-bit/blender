@@ -10,6 +10,9 @@
 #include <embree4/rtcore_ray.h>
 #include <embree4/rtcore_scene.h>
 
+/* Our Embree has its own API namespace (USD Nodes ADR 0082 › E0); nothing without one. */
+RTC_NAMESPACE_USE
+
 #ifdef __KERNEL_ONEAPI__
 #  include "kernel/device/oneapi/compat.h"
 #  include "kernel/device/oneapi/globals.h"
@@ -122,12 +125,38 @@ ccl_device_inline void kernel_embree_setup_rayhit(const Ray &ray,
 {
   kernel_embree_setup_ray(ray, rayhit.ray, visibility);
   rayhit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-  rayhit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
+  for (int level = 0; level < RTC_MAX_INSTANCE_LEVEL_COUNT; level++) {
+    rayhit.hit.instID[level] = RTC_INVALID_GEOMETRY_ID;
+  }
 }
 
 ccl_device_inline int kernel_embree_get_hit_object(const RTCHit *hit)
 {
   return (hit->instID[0] != RTC_INVALID_GEOMETRY_ID ? hit->instID[0] : hit->geomID) / 2;
+}
+
+/* The placement of a hit on a nested object (USD Nodes ADR 0082 › E2): each instance array level's element (Embree's
+ * instPrimID, outer first) times its stride. -1 for other objects. */
+ccl_device_inline int kernel_embree_get_hit_instance(KernelGlobals kg,
+                                                     const int object,
+                                                     const unsigned int *inst_prim_id)
+{
+#ifdef __INSTANCE_NESTING__
+  const KernelObjectInstance placed = kernel_data_fetch(object_instance, object);
+  if (placed.num_levels == 0) {
+    return -1;
+  }
+  uint instance = 0;
+  for (int l = 0; l < placed.num_levels; l++) {
+    instance += inst_prim_id[l] * kernel_data_fetch(instance_levels, placed.levels_offset + l).stride;
+  }
+  return int(instance);
+#else
+  (void)kg;
+  (void)object;
+  (void)inst_prim_id;
+  return -1;
+#endif
 }
 
 ccl_device_inline bool kernel_embree_is_self_intersection(const KernelGlobals kg,
@@ -150,6 +179,13 @@ ccl_device_inline bool kernel_embree_is_self_intersection(const KernelGlobals kg
     prim = kernel_data_fetch(curve_segments, prim).prim;
   }
 
+#ifdef __INSTANCE_NESTING__
+  /* The same primitive of another placement of a nested object is neither the ray's own surface nor its light. */
+  if (kernel_data_fetch(object_instance, object).num_levels > 0) {
+    return intersection_skip_self_shadow(
+        ray->self, object, prim, kernel_embree_get_hit_instance(kg, object, hit->instPrimID));
+  }
+#endif
   return intersection_skip_self_shadow(ray->self, object, prim);
 }
 
@@ -187,6 +223,7 @@ ccl_device_inline void kernel_embree_convert_hit(KernelGlobals kg,
   isect->t = ray->tfar;
   isect->prim = hit->primID + prim_offset;
   isect->object = object;
+  isect->instance = kernel_embree_get_hit_instance(kg, object, hit->instPrimID);
 
   const bool is_hair = hit->geomID & 1;
   if (is_hair) {
@@ -213,6 +250,7 @@ ccl_device_inline void kernel_embree_convert_sss_hit(
   isect->t = ray->tfar;
   isect->prim = hit->primID + prim_offset;
   isect->object = object;
+  isect->instance = kernel_embree_get_hit_instance(kg, object, hit->instPrimID);
   isect->type = kernel_data_fetch(objects, object).primitive_type;
 }
 
@@ -262,7 +300,8 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
     const RTCIntersectFunctionNArguments *args)
 {
   kernel_assert(args->N == 1);
-  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT == 1);
+  /* Scenes have one instance level; an Embree built with more (ADR 0082) reads level 0 the same. */
+  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT >= 1);
 
 #if defined(__GSPLATS__)
   CCLFirstHitContext *ctx = (CCLFirstHitContext *)(args->context);
@@ -310,7 +349,13 @@ ccl_device_forceinline void kernel_embree_custom_intersection_func_impl(
   potential_hit.v = 0.0f;
   potential_hit.primID = args->primID;
   potential_hit.geomID = args->geomID;
-  potential_hit.instID[0] = ctx->instID[0];
+  /* The instance stack of every level (an Embree built with more levels, ADR 0082). */
+  for (int level = 0; level < RTC_MAX_INSTANCE_LEVEL_COUNT; level++) {
+    potential_hit.instID[level] = ctx->instID[level];
+#  if defined(RTC_GEOMETRY_INSTANCE_ARRAY)
+    potential_hit.instPrimID[level] = ctx->instPrimID[level];
+#  endif
+  }
 
   const float old_tfar = ray_hit->ray.tfar;
   ray_hit->ray.tfar = isect_t;
@@ -341,7 +386,8 @@ ccl_device_forceinline void kernel_embree_custom_occluded_func_impl(
     const RTCOccludedFunctionNArguments *args)
 {
   kernel_assert(args->N == 1);
-  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT == 1);
+  /* Scenes have one instance level; an Embree built with more (ADR 0082) reads level 0 the same. */
+  static_assert(RTC_MAX_INSTANCE_LEVEL_COUNT >= 1);
 
 #if defined(__GSPLATS__)
   if (!args->valid[0]) {
@@ -580,7 +626,7 @@ ccl_device_forceinline void kernel_embree_filter_occluded_volume_all_func_impl(
     kernel_embree_convert_hit(kg, ray, hit, &current_isect);
 
     if (bvh_volume_anyhit_triangle_filter<false>(
-            kg, current_isect.object, current_isect.prim, cray->self, 0))
+            kg, current_isect.object, current_isect.prim, cray->self, 0, current_isect.instance))
     {
       *args->valid = 0;
       return;
@@ -738,6 +784,7 @@ ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
                                                         const ccl_private Ray *ray,
                                                         ccl_private LocalIntersection *local_isect,
                                                         const int local_object,
+                                                        const int local_instance,
                                                         ccl_private uint *lcg_state,
                                                         const int max_hits)
 {
@@ -778,11 +825,20 @@ ccl_device_intersect bool kernel_embree_intersect_local(KernelGlobals kg,
     float3 P = ray->P;
     float3 dir = ray->D;
     float3 idir = ray->D;
-#  ifdef __OBJECT_MOTION__
-    bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
-#  else
-    bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
+#  ifdef __INSTANCE_NESTING__
+    /* A nested object's placement: its geometry (the object's user data) in the placement's space. */
+    if (kernel_data_fetch(object_flag, local_object) & SD_OBJECT_NESTED) {
+      bvh_instance_push_nested(kg, local_object, local_instance, ray, &P, &dir, &idir);
+    }
+    else
 #  endif
+    {
+#  ifdef __OBJECT_MOTION__
+      bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
+#  else
+      bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
+#  endif
+    }
 
     rtc_ray.org_x = P.x;
     rtc_ray.org_y = P.y;
