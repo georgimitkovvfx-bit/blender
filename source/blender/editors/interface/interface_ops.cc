@@ -77,6 +77,7 @@
 
 /* Only for #UI_OT_editsource. */
 #include "ED_screen.hh"
+#include "ED_select_utils.hh"
 
 #include "NOD_socket.hh"
 
@@ -3017,6 +3018,97 @@ static void UI_OT_view_item_select(wmOperatorType *ot)
 /** \} */
 
 /* -------------------------------------------------------------------- */
+/** \name UI View Item Box Select Operator
+ *
+ * USDNODES (USD Nodes plan 29 › D): box select for views that allow selecting several items
+ * (`AbstractView::allow_multiselect_items()`), as in the Outliner: B, or a drag that starts on an
+ * item that cannot be dragged itself. Only items on screen have buttons, so only those are boxed.
+ * \{ */
+
+static bool view_box_select_poll(bContext *C)
+{
+  const AbstractView *view = get_view_focused(C);
+  return view != nullptr && view->is_multiselect_supported();
+}
+
+static wmOperatorStatus view_box_select_invoke(bContext *C, wmOperator *op, const wmEvent *event)
+{
+  const ARegion &region = *CTX_wm_region(C);
+  const AbstractViewItem *item = region_views_find_item_at(region, event->xy);
+  const bool wait_for_input = RNA_boolean_get(op->ptr, "wait_for_input");
+  if (!wait_for_input && item && item->create_drag_controller()) {
+    /* The item's own drag (reordering, dropping it elsewhere) wins. */
+    return OPERATOR_CANCELLED | OPERATOR_PASS_THROUGH;
+  }
+  return WM_gesture_box_invoke(C, op, event);
+}
+
+static wmOperatorStatus view_box_select_exec(bContext *C, wmOperator *op)
+{
+  ARegion *region = CTX_wm_region(C);
+  rcti box;
+  WM_operator_properties_border_to_rcti(op, &box);
+  const eSelectOp sel_op = eSelectOp(RNA_enum_get(op->ptr, "mode"));
+  rctf box_f;
+  BLI_rctf_rcti_copy(&box_f, &box);
+
+  /* The views the box touches, then their items: a new selection clears only those views. */
+  Vector<std::pair<AbstractViewItem *, bool>> items;
+  Set<const AbstractView *> touched;
+  for (Block &block : region->runtime->uiblocks) {
+    for (Button &but : block.buttons()) {
+      if (but.type != ButtonType::ViewItem) {
+        continue;
+      }
+      AbstractViewItem *item = static_cast<ButtonViewItem &>(but).view_item;
+      if (!item || !item->get_view().is_multiselect_supported() || !item->is_filtered_visible()) {
+        continue;
+      }
+      rctf rect;
+      block_to_region_rctf(region, &block, &rect, &but.rect);
+      const bool inside = BLI_rctf_isect(&rect, &box_f, nullptr);
+      items.append({item, inside});
+      if (inside) {
+        touched.add(&item->get_view());
+      }
+    }
+  }
+  if (touched.is_empty() && sel_op != SEL_OP_SET) {
+    return OPERATOR_CANCELLED;
+  }
+  for (auto [item, inside] : items) {
+    if (sel_op == SEL_OP_SET && touched.contains(&item->get_view())) {
+      item->set_selected(inside);
+    }
+    else if (inside && ELEM(sel_op, SEL_OP_ADD, SEL_OP_SUB)) {
+      item->set_selected(sel_op == SEL_OP_ADD);
+    }
+  }
+  ED_region_tag_redraw(region);
+  return OPERATOR_FINISHED;
+}
+
+static void UI_OT_view_box_select(wmOperatorType *ot)
+{
+  ot->name = "Box Select View Items";
+  ot->idname = "UI_OT_view_box_select";
+  ot->description = "Select the items of a view inside a box";
+
+  ot->invoke = view_box_select_invoke;
+  ot->exec = view_box_select_exec;
+  ot->modal = WM_gesture_box_modal;
+  ot->cancel = WM_gesture_box_cancel;
+  ot->poll = view_box_select_poll;
+
+  ot->flag = OPTYPE_INTERNAL;
+
+  WM_operator_properties_gesture_box(ot);
+  WM_operator_properties_select_operation_simple(ot);
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
 /** \name UI View Item Delete Operator
  *
  * Operator for deleting selected view items, bound to the `X` hotkey.
@@ -3386,6 +3478,7 @@ void operatortypes_ui()
   WM_operatortype_append(UI_OT_view_scroll);
   WM_operatortype_append(UI_OT_view_item_rename);
   WM_operatortype_append(UI_OT_view_item_select);
+  WM_operatortype_append(UI_OT_view_box_select);
   WM_operatortype_append(UI_OT_view_item_delete);
   WM_operatortype_append(UI_OT_view_item_navigate);
   WM_operatortype_append(UI_OT_view_item_focus);

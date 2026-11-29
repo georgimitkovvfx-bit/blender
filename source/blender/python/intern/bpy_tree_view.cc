@@ -16,14 +16,17 @@
  *   _bpy_tree_view.template(layout, name, delegate, rows=10)
  *
  * `delegate` has
- * - `children(parent_id)` -> sequence of `(id, label, has_children, expanded, active)`; the roots
- *   are the children of `""`. Asked for the roots and for every *expanded* row only, at each draw:
+ * - `children(parent_id)` -> sequence of `(id, label, has_children, expanded, active[, selected])`;
+ *   the roots are the children of `""`. Asked for the roots and for every *expanded* row only, at each draw:
  *   a tree of a million rows costs what is open, not what exists.
  * and may have
  * - `draw_row(layout, id)`: the row's own layout instead of its label;
  * - `set_expanded(id, expanded)`: a row was opened or closed (the delegate owns that state);
  * - `activate(id)`: a row was clicked;
- * - `context_menu(layout, id)`: fills the row's context menu.
+ * - `context_menu(layout, id)`: fills the row's context menu;
+ * - `set_selected(id, selected)`: rows can be selected together (Ctrl / Shift click, box select
+ *   with B or a drag): Blender changed a row's selection, the delegate owns that state
+ *   (`children()`'s `selected`). `_bpy_tree_view.multiselect` says this Blender has it.
  * A row's label names it among its siblings (as a prim's name does): Blender matches the rows of
  * one draw with those of the last by it.
  */
@@ -113,6 +116,8 @@ class PyTreeItem : public ui::AbstractTreeViewItem {
   bool has_children_;
   bool expanded_;
   bool active_;
+  /* As the delegate said, and as changes were told to it. */
+  bool selected_;
 
  public:
   PyTreeItem(PyTreeView &view,
@@ -120,12 +125,14 @@ class PyTreeItem : public ui::AbstractTreeViewItem {
              const char *label,
              const bool has_children,
              const bool expanded,
-             const bool active)
+             const bool active,
+             const bool selected)
       : view_(view),
         id_(std::move(id)),
         has_children_(has_children),
         expanded_(expanded),
-        active_(active)
+        active_(active),
+        selected_(selected)
   {
     label_ = label;
   }
@@ -147,6 +154,13 @@ class PyTreeItem : public ui::AbstractTreeViewItem {
   {
     return active_;
   }
+
+  std::optional<bool> should_be_selected() const override
+  {
+    return selected_;
+  }
+
+  void set_selected(bool select) override;
 };
 
 class PyTreeView : public ui::AbstractTreeView {
@@ -160,6 +174,9 @@ class PyTreeView : public ui::AbstractTreeView {
   PyTreeView(PyObject *delegate, const bContext *C) : delegate_(delegate), draw_context_(C)
   {
     Py_INCREF(delegate_);
+    if (PyObject_HasAttrString(delegate_, "set_selected")) {
+      allow_multiselect_items();
+    }
   }
 
   ~PyTreeView() override
@@ -203,20 +220,27 @@ class PyTreeView : public ui::AbstractTreeView {
     }
     for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(rows); i++) {
       const char *id, *label;
-      int has_children = 0, expanded = 0, active = 0;
+      int has_children = 0, expanded = 0, active = 0, selected = 0;
       if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(rows, i),
-                            "ss|ppp:children() row",
+                            "ss|pppp:children() row",
                             &id,
                             &label,
                             &has_children,
                             &expanded,
-                            &active))
+                            &active,
+                            &selected))
       {
         report_error();
         continue;
       }
       PyTreeItem &item = parent.add_tree_item<PyTreeItem>(
-          *this, std::string(id), label, has_children != 0, expanded != 0, active != 0);
+          *this,
+          std::string(id),
+          label,
+          has_children != 0,
+          expanded != 0,
+          active != 0,
+          active != 0 || selected != 0);
       if (has_children) {
         if (expanded) {
           /* `id` belongs to `rows`, which lives until this loop ends. */
@@ -263,6 +287,23 @@ void PyTreeItem::on_activate(bContext &C)
   if (PyObject_HasAttrString(view_.delegate(), "activate")) {
     Py_XDECREF(PyObject_CallMethod(view_.delegate(), "activate", "s", id_.c_str()));
   }
+}
+
+void PyTreeItem::set_selected(const bool select)
+{
+  ui::AbstractTreeViewItem::set_selected(select);
+  /* Blender also sets every row's state from `should_be_selected()` while building, and clears
+   * rows that were never selected: the delegate hears only of changes. No context here (it may come
+   * from a draw or an operator): the delegate must not need one. */
+  if (select == selected_ || !view_.is_multiselect_supported()) {
+    return;
+  }
+  selected_ = select;
+  const PyGILState_STATE gilstate = PyGILState_Ensure();
+  Py_XDECREF(PyObject_CallMethod(
+      view_.delegate(), "set_selected", "sO", id_.c_str(), select ? Py_True : Py_False));
+  report_error();
+  PyGILState_Release(gilstate);
 }
 
 void PyTreeItem::build_context_menu(bContext &C, ui::Layout &column) const
@@ -340,7 +381,12 @@ PyModuleDef module = {
 
 PyObject *BPyInit_tree_view()
 {
-  return PyModule_Create(&module);
+  PyObject *mod = PyModule_Create(&module);
+  /* Rows may be selected together (`set_selected`, the rows' `selected`): add-ons ask before using it. */
+  if (mod != nullptr) {
+    PyModule_AddObjectRef(mod, "multiselect", Py_True);
+  }
+  return mod;
 }
 
 }  // namespace blender
