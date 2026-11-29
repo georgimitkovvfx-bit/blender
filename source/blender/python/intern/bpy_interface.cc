@@ -41,6 +41,7 @@
 #include "bpy_path.hh"
 #include "bpy_props.hh"
 #include "bpy_rna.hh"
+#include "bpy_tree_view.hh"
 
 #include "bpy_app_translations.hh"
 
@@ -351,6 +352,8 @@ static _inittab bpy_internal_modules[] = {
 #ifdef WITH_HYDRA
     {"_bpy_hydra", BPyInit_hydra},
 #endif
+    /* USDNODES: Blender's tree view for Python (bpy_tree_view.cc). */
+    {"_bpy_tree_view", BPyInit_tree_view},
     {nullptr, nullptr},
 };
 
