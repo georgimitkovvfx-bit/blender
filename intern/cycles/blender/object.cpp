@@ -471,6 +471,48 @@ bool BlenderSync::sync_object_attributes(blender::Object &b_ob,
 
 /* Object Loop */
 
+void BlenderSync::sync_instance_array_owners(blender::Depsgraph &b_depsgraph,
+                                            blender::ViewLayer &b_view_layer,
+                                            blender::View3D *b_v3d,
+                                            const float motion_time,
+                                            BlenderObjectCulling &culling,
+                                            blender::Set<const blender::Object *> &owners)
+{
+  /* The objects the loop below sees, without their duplis: each whose instances become instance arrays (made, kept or,
+   * at a motion step, given that step). */
+  blender::DEGObjectIterSettings settings{};
+  settings.depsgraph = &b_depsgraph;
+  settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS & ~blender::DEG_ITER_OBJECT_FLAG_DUPLI;
+  blender::DEGObjectIterData data{};
+  data.settings = &settings;
+  data.graph = settings.depsgraph;
+  data.flag = settings.flags;
+  ITER_BEGIN (blender::DEG_iterator_objects_begin,
+              blender::DEG_iterator_objects_next,
+              blender::DEG_iterator_objects_end,
+              &data,
+              blender::Object *,
+              b_ob)
+  {
+    if ((b_v3d && !BKE_object_is_visible_in_viewport(b_v3d, b_ob)) ||
+        (BKE_object_visibility(b_ob, data.eval_mode) & blender::OB_VISIBLE_INSTANCES) == 0)
+    {
+      continue;
+    }
+    if (motion_time != 0.0f) {
+      if (instance_array_owners_.count(b_ob->id.name + 2)) {
+        sync_instance_arrays_motion(*b_ob, motion_time);
+        owners.add(DEG_get_original(b_ob));
+      }
+    }
+    else if (sync_instance_arrays(b_view_layer, *b_ob, culling)) {
+      instance_array_owners_.insert(b_ob->id.name + 2);
+      owners.add(DEG_get_original(b_ob));
+    }
+  }
+  ITER_END;
+}
+
 void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
                                blender::bScreen *b_screen,
                                blender::View3D *b_v3d,
@@ -486,7 +528,7 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
     /* prepare for sync */
     geometry_map.pre_sync();
     object_map.pre_sync();
-    free_instance_arrays();
+    begin_instance_arrays_sync();
     instance_array_owners_.clear();
     procedural_map.pre_sync();
     particle_system_map.pre_sync();
@@ -514,9 +556,15 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
 
   BKE_view_layer_synced_ensure(*b_data, b_scene, &b_view_layer);
 
+  /* Instance arrays (instance_arrays.cpp, USD Nodes plan 32): owners decided before the object loop, which then gets no
+   * dupli list for them. */
+  blender::Set<const blender::Object *> instance_array_owners;
+  sync_instance_array_owners(b_depsgraph, b_view_layer, b_v3d, motion_time, culling, instance_array_owners);
+
   blender::DEGObjectIterSettings deg_iter_settings{};
   deg_iter_settings.depsgraph = &b_depsgraph;
   deg_iter_settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
+  deg_iter_settings.objects_without_duplis = &instance_array_owners;
   blender::DEGObjectIterData deg_iter_data{};
   deg_iter_data.settings = &deg_iter_settings;
   deg_iter_data.graph = deg_iter_settings.depsgraph;
@@ -536,16 +584,6 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
     }
 
     /* An owner's copies placed by its instance arrays: not as objects (plan 32). */
-    if (deg_iter_data.dupli_object_current &&
-        instance_array_owners_.find(deg_iter_data.dupli_parent) != instance_array_owners_.end())
-    {
-      continue;
-    }
-    if (!deg_iter_data.dupli_object_current && !motion &&
-        sync_instance_arrays(b_view_layer, *b_ob, culling))
-    {
-      instance_array_owners_.insert(b_ob);
-    }
 
     /* Load per-object culling data. */
     culling.init_object(scene, *b_ob);
@@ -600,6 +638,7 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
     /* Handle removed data and modified pointers, as this may free memory, delete Nodes in the
      * right order to ensure that dependent data is freed after their users. Objects should be
      * freed before particle systems and geometries. */
+    end_instance_arrays_sync();
     object_map.post_sync();
     geometry_map.post_sync();
     particle_system_map.post_sync();

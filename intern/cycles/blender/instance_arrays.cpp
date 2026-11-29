@@ -34,17 +34,56 @@
 
 #include <cstdlib>
 #include <functional>
+#include <unordered_map>
 
 CCL_NAMESPACE_BEGIN
 
-struct BlenderInstanceArrays {
-  /* The chains' root arrays (deleting one deletes its placements), every array and the groups between them. */
+/* One chain as made: its arrays (outer first), each level's element by Blender's instance id (to find a copy again at a
+ * motion step), and its prototype (null: nothing rendered). */
+struct ChainRecord {
   vector<InstanceArray *> arrays;
-  vector<InstanceArray *> all_arrays;
+  vector<std::unordered_map<int, size_t>> elements;
+  Object *prototype = nullptr;
+};
+
+/* What one owner placed: kept from sync to sync until it or an object its chains place changes. */
+struct OwnerArrays {
+  /* Its chains in the order collect_chains gives them (the motion passes find them again in that order). */
+  vector<ChainRecord> chains;
+  /* The chains' root arrays (deleting one deletes its placements), every array and the groups between them. */
+  vector<InstanceArray *> roots;
+  vector<InstanceArray *> all;
   vector<InstanceGroup *> groups;
   /* Outside the scene's objects: what each array's placements copy. */
   vector<unique_ptr<Object>> prototypes;
+  /* The owner and every object its chains place, by name: an update of one of them rebuilds the owner. */
+  set<std::string> objects;
+  bool seen = false;
 };
+
+struct BlenderInstanceArrays {
+  std::unordered_map<std::string, OwnerArrays> owners;
+};
+
+static void free_owner(Scene *scene, OwnerArrays &owner)
+{
+  InstanceExpansion *expansion = InstanceExpansion::find(scene);
+  if (!expansion) {
+    return;
+  }
+  for (InstanceArray *array : owner.roots) {
+    expansion->delete_array(scene, array); /* a root: its placements too */
+  }
+  for (InstanceGroup *group : owner.groups) {
+    expansion->delete_group(scene, group);
+  }
+  for (InstanceArray *array : owner.all) {
+    if (std::find(owner.roots.begin(), owner.roots.end(), array) == owner.roots.end()) {
+      expansion->delete_array(scene, array);
+    }
+  }
+  expansion->tag_update(scene);
+}
 
 static bool places_by_itself(const blender::Object &b_ob)
 {
@@ -131,8 +170,7 @@ bool BlenderSync::instance_arrays_enabled() const
   if (env && env[0] == '0') {
     return false;
   }
-  /* Motion blur needs the elements' steps (plan 32 › C). */
-  return (b_scene->r.mode & blender::R_MBLUR) == 0;
+  return true;
 }
 
 /* One level of a chain: the elements of an instances component that place one object — their transforms into the
@@ -226,45 +264,16 @@ static bool chain_object(const blender::Object &b_ob, const int depth, const cha
   return true;
 }
 
-bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
-                                       blender::Object &b_ob,
-                                       BlenderObjectCulling &culling)
-{
-  const blender::bke::Instances *instances = instances_of(b_ob);
-  if (!instances || instances->instances_num() == 0) {
-    return false;
-  }
-  const auto copies = [&](const char *reason) {
-    LOG_DEBUG << "Instance arrays: " << b_ob.id.name + 2 << " keeps its copies (" << reason << ")";
-    return false;
-  };
-  if (!instance_arrays_enabled()) {
-    return copies("off: motion blur or CYCLES_INSTANCE_ARRAYS=0");
-  }
-  if (culling.enabled()) {
-    return copies("culling");
-  }
-  if (places_by_itself(b_ob)) {
-    return copies("it places objects by itself too");
-  }
-  if (has_other_components(b_ob)) {
-    return copies("other components besides its instances");
-  }
-  for (const blender::bke::InstanceReference &reference : instances->references()) {
-    const Placed placed = resolve_reference(reference);
-    const char *reason = "a collection or geometry reference";
-    if (!placed.object || !chain_object(*placed.object, 1, reason)) {
-      return copies(reason);
-    }
-  }
+/* Each mesh `b_ob`'s instances place, through the levels above it (outer first): its own mesh at the end of one chain,
+ * its own instances one level deeper. False when a reference is not a plain mesh object. */
+struct Chain {
+  vector<ChainLevel> levels;
+  blender::Object *object;
+};
 
-  /* The chains: each object placed through the levels above it, its own mesh at the end of one (a prototype synced as
-   * Blender's copies of it are), its own instances one level deeper. */
-  struct Chain {
-    vector<ChainLevel> levels;
-    blender::Object *object;
-  };
-  vector<Chain> chains;
+static bool collect_chains(const blender::Object &b_ob, vector<Chain> &chains)
+{
+  chains.clear();
   const std::function<bool(blender::Object &, vector<ChainLevel> &)> walk = [&](blender::Object &placed,
                                                                                vector<ChainLevel> &levels) {
     chains.push_back({levels, &placed});
@@ -287,18 +296,77 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
     }
     return true;
   };
-  {
-    vector<ChainLevel> top;
-    vector<Placed> objects;
-    if (!split_levels(*instances, b_ob.object_to_world(), top, objects)) {
-      return copies("a collection or geometry reference");
+  const blender::bke::Instances *instances = instances_of(b_ob);
+  vector<ChainLevel> top;
+  vector<Placed> objects;
+  if (!instances || !split_levels(*instances, b_ob.object_to_world(), top, objects)) {
+    return false;
+  }
+  for (size_t r = 0; r < top.size(); r++) {
+    vector<ChainLevel> levels{std::move(top[r])};
+    if (!walk(*objects[r].object, levels)) {
+      return false;
     }
-    for (size_t r = 0; r < top.size(); r++) {
-      vector<ChainLevel> levels{std::move(top[r])};
-      if (!walk(*objects[r].object, levels)) {
-        return copies("a collection or geometry reference");
+  }
+  return true;
+}
+
+bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
+                                       blender::Object &b_ob,
+                                       BlenderObjectCulling &culling)
+{
+  const blender::bke::Instances *instances = instances_of(b_ob);
+  if (!instances || instances->instances_num() == 0) {
+    return false;
+  }
+  const auto copies = [&](const char *reason) {
+    LOG_DEBUG << "Instance arrays: " << b_ob.id.name + 2 << " keeps its copies (" << reason << ")";
+    return false;
+  };
+  if (!instance_arrays_enabled()) {
+    return copies("off: CYCLES_INSTANCE_ARRAYS=0");
+  }
+  if (culling.enabled()) {
+    return copies("culling");
+  }
+  const std::string name = b_ob.id.name + 2;
+  if (!instance_arrays_) {
+    instance_arrays_ = new BlenderInstanceArrays();
+  }
+  if (const auto kept = instance_arrays_->owners.find(name); kept != instance_arrays_->owners.end()) {
+    const bool changed = std::any_of(kept->second.objects.begin(), kept->second.objects.end(),
+                                     [&](const std::string &object) { return instance_arrays_updated_.count(object); });
+    if (!changed) {
+      /* As made: its prototypes' geometry is still in use (Blender's sync deletes what no object used). */
+      for (const unique_ptr<Object> &prototype : kept->second.prototypes) {
+        geometry_map.used(prototype->get_geometry());
       }
+      kept->second.seen = true;
+      LOG_DEBUG << "Instance arrays: " << name << " kept (nothing it places changed)";
+      return true;
     }
+    free_owner(scene, kept->second);
+    instance_arrays_->owners.erase(kept);
+  }
+  if (places_by_itself(b_ob)) {
+    return copies("it places objects by itself too");
+  }
+  if (has_other_components(b_ob)) {
+    return copies("other components besides its instances");
+  }
+  for (const blender::bke::InstanceReference &reference : instances->references()) {
+    const Placed placed = resolve_reference(reference);
+    const char *reason = "a collection or geometry reference";
+    if (!placed.object || !chain_object(*placed.object, 1, reason)) {
+      return copies(reason);
+    }
+  }
+
+  /* The chains: each object placed through the levels above it, its own mesh at the end of one (a prototype synced as
+   * Blender's copies of it are), its own instances one level deeper. */
+  vector<Chain> chains;
+  if (!collect_chains(b_ob, chains)) {
+    return copies("a collection or geometry reference");
   }
 
   /* Prototypes first: a material reading per-copy Object / Instancer attributes leaves the owner's copies as they are. */
@@ -331,36 +399,69 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
     prototypes[c]->set_geometry(geometry);
     sync_object_settings(prototypes[c].get(), b_ob, placed, b_ob_info, use_holdout, visibility);
     prototypes[c]->set_tfm(transform_identity());
+
+    /* Motion as sync_object_motion_init gives Blender's copies: the steps of the owner and the placed object; the
+     * prototype's own motion is the identity (its placements move with their elements). */
+    int motion_steps = 0;
+    bool use_motion_blur = false;
+    const Scene::MotionType need_motion = scene->need_motion();
+    if (need_motion == Scene::MOTION_BLUR) {
+      motion_steps = object_motion_steps(b_ob, placed, Object::MAX_MOTION_STEPS);
+      use_motion_blur = motion_steps && object_use_deform_motion(b_ob, placed);
+    }
+    else if (need_motion != Scene::MOTION_NONE) {
+      motion_steps = 3;
+    }
+    geometry->set_use_motion_blur(use_motion_blur);
+    array<Transform> motion;
+    motion.resize(motion_steps, transform_identity());
+    prototypes[c]->set_motion(motion);
+    for (int step = 0; step < motion_steps; step++) {
+      motion_times.insert(prototypes[c]->motion_time(step));
+    }
   }
 
   /* Each chain: an array per level (a group holding the next), the innermost placing the prototype; the root carries
    * Blender's random id of every placement (outer-major), or, for chains too large for that, each level its own. */
   InstanceExpansion *expansion = InstanceExpansion::get(scene);
-  if (!instance_arrays_) {
-    instance_arrays_ = new BlenderInstanceArrays();
-  }
   size_t placements = 0;
+  OwnerArrays &owner = instance_arrays_->owners[name];
+  owner.seen = true;
+  owner.objects.insert(name);
+  for (const Chain &chain : chains) {
+    owner.objects.insert(chain.object->id.name + 2);
+  }
+  vector<ChainRecord> &records = owner.chains;
+  records.assign(chains.size(), ChainRecord());
   for (size_t c = 0; c < chains.size(); c++) {
     if (!prototypes[c]) {
       continue;
     }
     const vector<ChainLevel> &levels = chains[c].levels;
+    /* Every step the centre's until a motion pass gives it (a copy missing then keeps still). */
+    const size_t num_steps = std::max<size_t>(prototypes[c]->get_motion().size(), 1);
     vector<InstanceArray *> arrays;
     for (const ChainLevel &level : levels) {
       InstanceArray *array = expansion->create_array();
-      array->steps.assign(1, level.transforms);
+      array->steps.assign(num_steps, level.transforms);
+      std::unordered_map<int, size_t> &elements = records[c].elements.emplace_back();
+      for (size_t e = 0; e < level.ids.size(); e++) {
+        elements.emplace(level.ids[e], e);
+      }
       if (!arrays.empty()) {
         InstanceGroup *group = expansion->create_group();
         group->arrays.push_back(array);
         arrays.back()->group = group;
-        instance_arrays_->groups.push_back(group);
+        owner.groups.push_back(group);
       }
       arrays.push_back(array);
     }
     arrays.back()->object = prototypes[c].get();
-    instance_arrays_->arrays.push_back(arrays.front());
+    records[c].arrays = arrays;
+    records[c].prototype = prototypes[c].get();
+    owner.roots.push_back(arrays.front());
     for (InstanceArray *array : arrays) {
-      instance_arrays_->all_arrays.push_back(array);
+      owner.all.push_back(array);
     }
 
     size_t count = 1;
@@ -391,7 +492,7 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
       LOG_WARNING << "Instance arrays: " << b_ob.id.name + 2 << " places " << count << " copies of "
                   << chains[c].object->id.name + 2 << ": too many for a random id each, each level's own instead";
     }
-    instance_arrays_->prototypes.push_back(std::move(prototypes[c]));
+    owner.prototypes.push_back(std::move(prototypes[c]));
   }
   expansion->tag_update(scene);
   LOG_DEBUG << "Instance arrays: " << b_ob.id.name + 2 << " places " << placements << " copies through "
@@ -399,27 +500,86 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
   return true;
 }
 
+void BlenderSync::sync_instance_arrays_motion(blender::Object &b_ob, const float motion_time)
+{
+  if (!instance_arrays_) {
+    return;
+  }
+  const auto found = instance_arrays_->owners.find(b_ob.id.name + 2);
+  if (found == instance_arrays_->owners.end()) {
+    return;
+  }
+  vector<ChainRecord> &records = found->second.chains;
+  vector<Chain> chains;
+  if (!collect_chains(b_ob, chains) || chains.size() != records.size()) {
+    LOG_DEBUG << "Instance arrays: " << b_ob.id.name + 2 << " changed its chains at motion time " << motion_time
+              << ": its copies keep still there";
+    return;
+  }
+  for (size_t c = 0; c < chains.size(); c++) {
+    ChainRecord &record = records[c];
+    if (!record.prototype || chains[c].levels.size() != record.arrays.size()) {
+      continue;
+    }
+    const int step = record.prototype->motion_step(motion_time);
+    if (step < 0) {
+      continue;
+    }
+    /* The elements Blender still has at this time, found by their instance id. */
+    for (size_t l = 0; l < record.arrays.size(); l++) {
+      const ChainLevel &level = chains[c].levels[l];
+      InstanceArray *array = record.arrays[l];
+      for (size_t e = 0; e < level.ids.size(); e++) {
+        const auto element = record.elements[l].find(level.ids[e]);
+        if (element != record.elements[l].end()) {
+          array->steps[step][element->second] = level.transforms[e];
+        }
+      }
+      array->modified = true;
+    }
+    /* The prototype's deformation, as Blender's copies of it get it. */
+    blender::Object &placed = *chains[c].object;
+    const bool adaptive = object_subdivision_type(placed, preview, use_adaptive_subdivision) !=
+                          Mesh::SUBDIVISION_NONE;
+    BObjectInfo b_ob_info{&placed, &placed, object_get_data(placed, adaptive), adaptive};
+    sync_geometry_motion(b_ob_info, record.prototype, motion_time, false, nullptr);
+  }
+  InstanceExpansion::get(scene)->tag_update(scene);
+}
+
+void BlenderSync::begin_instance_arrays_sync()
+{
+  if (instance_arrays_) {
+    for (auto &[name, owner] : instance_arrays_->owners) {
+      owner.seen = false;
+    }
+  }
+}
+
+void BlenderSync::end_instance_arrays_sync()
+{
+  /* Owners not met in this sync (deleted, hidden, no longer placing what arrays carry): their arrays go. */
+  if (instance_arrays_) {
+    for (auto it = instance_arrays_->owners.begin(); it != instance_arrays_->owners.end();) {
+      if (!it->second.seen) {
+        free_owner(scene, it->second);
+        it = instance_arrays_->owners.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
+  }
+  instance_arrays_updated_.clear();
+}
+
 void BlenderSync::free_instance_arrays()
 {
   if (!instance_arrays_) {
     return;
   }
-  InstanceExpansion *expansion = InstanceExpansion::find(scene);
-  if (expansion) {
-    for (InstanceArray *array : instance_arrays_->arrays) {
-      expansion->delete_array(scene, array); /* a root: its placements too */
-    }
-    for (InstanceGroup *group : instance_arrays_->groups) {
-      expansion->delete_group(scene, group);
-    }
-    for (InstanceArray *array : instance_arrays_->all_arrays) {
-      if (std::find(instance_arrays_->arrays.begin(), instance_arrays_->arrays.end(), array) ==
-          instance_arrays_->arrays.end())
-      {
-        expansion->delete_array(scene, array);
-      }
-    }
-    expansion->tag_update(scene);
+  for (auto &[name, owner] : instance_arrays_->owners) {
+    free_owner(scene, owner);
   }
   delete instance_arrays_;
   instance_arrays_ = nullptr;

@@ -7,6 +7,8 @@
 #include "DNA_userdef_types.h"
 #include "RNA_types.hh"
 
+#include "BLI_set.hh"
+
 #include "blender/id_map.h"
 #include "blender/util.h"
 #include "blender/viewport.h"
@@ -286,9 +288,20 @@ class BlenderSync {
   /* Geometry Nodes instances as instance arrays (instance_arrays.cpp, USD Nodes plan 32): the arrays and prototypes
    * made this sync, and the owners whose copies the object loop skips. */
   BlenderInstanceArrays *instance_arrays_ = nullptr;
-  set<const blender::Object *> instance_array_owners_;
+  set<std::string> instance_array_owners_;
+  /* Objects updated since the last sync (sync_recalc): owners placing one of them are made again. */
+  set<std::string> instance_arrays_updated_;
+  void begin_instance_arrays_sync();
+  void sync_instance_array_owners(blender::Depsgraph &b_depsgraph,
+                                  blender::ViewLayer &b_view_layer,
+                                  blender::View3D *b_v3d,
+                                  float motion_time,
+                                  BlenderObjectCulling &culling,
+                                  blender::Set<const blender::Object *> &owners);
+  void end_instance_arrays_sync();
   bool instance_arrays_enabled() const;
   bool sync_instance_arrays(blender::ViewLayer &b_view_layer, blender::Object &b_ob, BlenderObjectCulling &culling);
+  void sync_instance_arrays_motion(blender::Object &b_ob, float motion_time);
   void free_instance_arrays();
   /* What a copy of `b_ob` placed by `b_parent` renders with (sync_object and the instance arrays' prototypes). */
   PathRayVisibility object_visibility(blender::ViewLayer &b_view_layer,

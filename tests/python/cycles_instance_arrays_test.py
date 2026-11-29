@@ -100,7 +100,17 @@ def scene(image: str, device: str, case: str) -> None:
         placed.data.materials.append(material)
         place_on_points(placed, leaf, keep_own=True)
         bpy.ops.mesh.primitive_grid_add(x_subdivisions=19, y_subdivisions=19, size=20)
-    place_on_points(bpy.context.active_object, placed, keep_own=False)
+    owner = bpy.context.active_object
+    place_on_points(owner, placed, keep_own=False)
+    if case == "motion":
+        # the owner moves across the shutter: every copy (and every nested leaf) moves with it
+        scene.render.use_motion_blur = True
+        scene.frame_set(1)
+        owner.location = (0, 0, 0)
+        owner.keyframe_insert("location", frame=1)
+        owner.location = (1.5, 0, 0)
+        owner.keyframe_insert("location", frame=2)
+        scene.frame_set(1)
 
     scene.render.filepath = image
     bpy.ops.render.render(write_still=True)
@@ -118,7 +128,7 @@ def render(folder: str, case: str, arrays: bool) -> tuple:
     return pixels, result.stdout + result.stderr
 
 
-def check(folder: str, case: str, expected: str) -> float:
+def check(folder: str, case: str, expected: str, tolerance: float = 2e-3) -> float:
     copies, copies_log = render(folder, case, arrays=False)
     arrays, arrays_log = render(folder, case, arrays=True)
     assert expected in arrays_log, f"{case}: {arrays_log[-2000:]}"
@@ -127,11 +137,11 @@ def check(folder: str, case: str, expected: str) -> float:
     mean = sum(difference) / len(difference)
     worst = sum(1 for d in difference if d > 0.05) / len(difference)
     # the same random per copy: the same colours; the noise of 16 samples is the same (same seed, same geometry)
-    assert mean < 2e-3 and worst < 0.01, f"{case}: arrays against Blender's copies: mean {mean:.5f}, {worst:.2%} off"
+    assert mean < tolerance and worst < 5 * tolerance,         f"{case}: arrays against Blender's copies: mean {mean:.5f}, {worst:.2%} off"
     reds = sum(1 for i in range(0, len(copies), 4) if copies[i] > copies[i + 2] + 0.1)
     blues = sum(1 for i in range(0, len(copies), 4) if copies[i + 2] > copies[i] + 0.1)
     assert reds > 50 and blues > 50, f"{case}: the copies' random spreads the colours (reds {reds}, blues {blues})"
-    return mean
+    return mean, arrays
 
 
 def main() -> None:
@@ -139,10 +149,18 @@ def main() -> None:
         scene(ARGS[-1], DEVICE, ARGS[-2])
         return
     with tempfile.TemporaryDirectory() as folder:
-        flat = check(folder, "flat", "Instance arrays: Grid places 2500 copies through 1 chains")
+        flat, _ = check(folder, "flat", "Instance arrays: Grid places 2500 copies through 1 chains")
         # 400 trees: 400 trunks and 3 200 leaves, two chains (the trunk's, and the leaf's through the tree)
-        nested = check(folder, "nested", "Instance arrays: Grid places 3600 copies through 2 chains")
-    print(f"CYCLES_INSTANCE_ARRAYS_TEST OK ({DEVICE}): mean difference {flat:.5f} (one level), {nested:.5f} (nested)")
+        nested, still = check(folder, "nested", "Instance arrays: Grid places 3600 copies through 2 chains")
+        # the same forest moving with motion blur: each copy's steps found again by its instance id at every motion
+        # time; interpolated per level instead of per object, so equal within a little noise
+        motion, blurred = check(folder, "motion", "Instance arrays: Grid places 3600 copies through 2 chains",
+                                tolerance=0.01)
+    # and blurred: not the still forest (a motion blur silently off would match its copies too)
+    changed = sum(1 for i in range(0, len(still), 4) if abs(still[i] - blurred[i]) > 0.1)
+    assert changed > 0.05 * len(still) / 4, f"motion blur: only {changed} pixels differ from the still forest"
+    print(f"CYCLES_INSTANCE_ARRAYS_TEST OK ({DEVICE}): mean difference {flat:.5f} (one level), {nested:.5f} (nested), "
+          f"{motion:.5f} (motion blur)")
 
 
 if __name__ == "__main__":

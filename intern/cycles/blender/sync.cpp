@@ -156,6 +156,8 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
     /* Object */
     else if (b_id->id_type() == blender::ID_OB) {
       blender::Object *b_ob = blender::id_cast<blender::Object *>(b_id);
+      /* Instance arrays placing it are made again (instance_arrays.cpp). */
+      instance_arrays_updated_.insert(b_ob->id.name + 2);
       const bool can_have_geometry = object_can_have_geometry(*b_ob);
       const bool is_light = !can_have_geometry && object_is_light(*b_ob);
 
