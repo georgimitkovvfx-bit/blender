@@ -159,7 +159,8 @@ static gpu::Shader *composite_shader()
   return shader;
 }
 
-gpu::Texture *DrawTexture::create_depth_from_buffer(pxr::HdRenderBuffer *buffer)
+gpu::Texture *DrawTexture::create_depth_from_buffer(pxr::HdRenderBuffer *buffer,
+                                                    const void *data)
 {
   if (buffer == nullptr || buffer->GetFormat() != pxr::HdFormat::HdFormatFloat32) {
     return nullptr;
@@ -179,9 +180,13 @@ gpu::Texture *DrawTexture::create_depth_from_buffer(pxr::HdRenderBuffer *buffer)
                                            GPU_TEXTURE_USAGE_GENERAL,
                                            nullptr);
   }
-  void *data = buffer->Map();
-  GPU_texture_update(depth_texture_, GPU_DATA_FLOAT, data);
-  buffer->Unmap();
+  if (data) {
+    GPU_texture_update(depth_texture_, GPU_DATA_FLOAT, data);
+  }
+  else {
+    GPU_texture_update(depth_texture_, GPU_DATA_FLOAT, buffer->Map());
+    buffer->Unmap();
+  }
   return depth_texture_;
 }
 
@@ -198,7 +203,7 @@ void DrawTexture::draw_with_depth(const pxr::GfVec4d &viewport,
   GPU_texture_unbind(depth);
 }
 
-void DrawTexture::create_from_buffer(pxr::HdRenderBuffer *buffer)
+void DrawTexture::create_from_buffer(pxr::HdRenderBuffer *buffer, const void *data)
 {
   if (buffer == nullptr) {
     return;
@@ -234,9 +239,13 @@ void DrawTexture::create_from_buffer(pxr::HdRenderBuffer *buffer)
                                      nullptr);
   }
 
-  void *data = buffer->Map();
-  GPU_texture_update(texture_, data_format, data);
-  buffer->Unmap();
+  if (data) {
+    GPU_texture_update(texture_, data_format, data);
+  }
+  else {
+    GPU_texture_update(texture_, data_format, buffer->Map());
+    buffer->Unmap();
+  }
 }
 
 void DrawTexture::draw(gpu::Shader *shader, const pxr::GfVec4d &viewport, gpu::Texture *tex)
@@ -314,12 +323,22 @@ void ViewportEngine::render()
     depth = write_depth ? gpu_task->get_aov_texture(pxr::HdAovTokens->depth) : nullptr;
   }
   else {
-    draw_texture_.create_from_buffer(
-        render_task_delegate_->get_aov_buffer(pxr::HdAovTokens->color));
+    pxr::HdRenderBuffer *color_buffer = render_task_delegate_->get_aov_buffer(
+        pxr::HdAovTokens->color);
+    pxr::HdRenderBuffer *depth_buffer = write_depth ? render_task_delegate_->get_aov_buffer(
+                                                          pxr::HdAovTokens->depth) :
+                                                      nullptr;
+    /* USDNODES: Storm on Vulkan: both images in one fast read; any other renderer maps its
+     * buffers. */
+    const void *color_data = nullptr;
+    const void *depth_data = nullptr;
+    if (hgi_) {
+      vulkan_readback_.read(color_buffer, depth_buffer, &color_data, &depth_data);
+    }
+    draw_texture_.create_from_buffer(color_buffer, color_data);
     color = draw_texture_.texture();
-    depth = write_depth ? draw_texture_.create_depth_from_buffer(
-                              render_task_delegate_->get_aov_buffer(pxr::HdAovTokens->depth)) :
-                          nullptr;
+    depth = depth_buffer ? draw_texture_.create_depth_from_buffer(depth_buffer, depth_data) :
+                           nullptr;
   }
   if (depth) {
     draw_texture_.draw_with_depth(draw_viewport, color, depth);

@@ -47,6 +47,11 @@ if(WITH_OPENGL_BACKEND)
   add_definitions(-DWITH_OPENGL_BACKEND)
 endif()
 
+# USDNODES: vulkan_readback.cc uses USD's hgiVulkan, whose headers include Vulkan's and VMA's.
+if(WITH_VULKAN_BACKEND)
+  add_definitions(-DWITH_VULKAN_BACKEND)
+endif()
+
 set(INC
   ../../../../intern/guardedalloc
   ../../blenlib
@@ -62,6 +67,13 @@ set(INC
 
 set(INC_SYS
 )
+
+if(WITH_VULKAN_BACKEND)
+  list(APPEND INC_SYS
+    ../../../../extern/vulkan_memory_allocator
+    ${VULKAN_INCLUDE_DIRS}
+  )
+endif()
 
 set(LIB
   PRIVATE bf::blenkernel
@@ -90,6 +102,7 @@ set(SRC
   python.cc
   render_task_delegate.cc
   stage_scene.cc
+  vulkan_readback.cc
   viewport_engine.cc
 
   camera.hh
@@ -101,8 +114,16 @@ set(SRC
   render_task_delegate.hh
   settings.hh
   stage_scene.hh
+  vulkan_readback.hh
   viewport_engine.hh
 )
+
+if(WITH_VULKAN_BACKEND)
+  # USDNODES: Vulkan's functions as Blender calls them, through volk's tables.
+  list(APPEND LIB
+    PRIVATE bf::extern::volk
+  )
+endif()
 
 blender_add_lib(bf_render_hydra "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 

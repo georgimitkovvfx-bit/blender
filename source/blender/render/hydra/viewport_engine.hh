@@ -11,6 +11,7 @@
 #include "GPU_texture.hh"
 
 #include "engine.hh"
+#include "vulkan_readback.hh"
 
 namespace blender::render::hydra {
 
@@ -25,9 +26,10 @@ class DrawTexture {
   DrawTexture();
   ~DrawTexture();
 
-  void create_from_buffer(pxr::HdRenderBuffer *buffer);
+  /** USDNODES: `data` are the buffer's pixels when they were read already (#VulkanReadback). */
+  void create_from_buffer(pxr::HdRenderBuffer *buffer, const void *data = nullptr);
   /** USDNODES: the depth buffer as a texture; null when the renderer gave no float depth. */
-  gpu::Texture *create_depth_from_buffer(pxr::HdRenderBuffer *buffer);
+  gpu::Texture *create_depth_from_buffer(pxr::HdRenderBuffer *buffer, const void *data = nullptr);
   void draw(gpu::Shader *shader, const pxr::GfVec4d &viewport, gpu::Texture *tex = nullptr);
   /** USDNODES: colour and window depth together, so that overlays are hidden behind the image. */
   void draw_with_depth(const pxr::GfVec4d &viewport, gpu::Texture *color, gpu::Texture *depth);
@@ -40,6 +42,8 @@ class ViewportEngine : public Engine {
  private:
   double time_begin_;
   DrawTexture draw_texture_;
+  /* USDNODES: Storm's image on Vulkan (plan 29 › B). */
+  VulkanReadback vulkan_readback_;
 
  public:
   using Engine::Engine;
