@@ -278,6 +278,11 @@ void ViewportEngine::render()
 
   render_task_delegate_->add_aov(pxr::HdAovTokens->color);
   render_task_delegate_->add_aov(pxr::HdAovTokens->depth);
+  if (!pick_task_delegate_ && !stages_.empty()) {
+    /* USDNODES: render delegates without Storm's pick task are picked from their id AOVs. */
+    render_task_delegate_->add_aov(pxr::HdAovTokens->primId);
+    render_task_delegate_->add_aov(pxr::HdAovTokens->instanceId);
+  }
 
   /* USDNODES: an add-on's edits of a kept stage come without a depsgraph update (no sync). */
   stages_apply_pending_updates();

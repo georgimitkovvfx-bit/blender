@@ -7,7 +7,9 @@
 #include <pxr/base/plug/plugin.h>
 #include <pxr/base/plug/registry.h>
 #include <pxr/imaging/hd/flatteningSceneIndex.h>
+#include <pxr/imaging/hd/renderBuffer.h>
 #include <pxr/imaging/hd/rendererPluginRegistry.h>
+#include <pxr/imaging/hd/rprim.h>
 #include <pxr/imaging/hdSt/renderDelegate.h>
 #include <pxr/imaging/hd/legacyTaskFactory.h>
 #include <pxr/imaging/hd/legacyTaskSchema.h>
@@ -279,24 +281,31 @@ bool Engine::pick(const pxr::GfMatrix4d &view,
                   const int height,
                   PickResult &r_result)
 {
-  if (!pick_task_delegate_ || width < 1 || height < 1) {
+  if (width < 1 || height < 1) {
     return false;
   }
-  stages_apply_pending_updates();
-
-  /* The camera narrowed to the pixel: its centre moved to the origin of the image plane, then
-   * that plane scaled so that the pick image covers a few pixels around it. */
-  const double centre_x = 2.0 * (double(x) + 0.5) / double(width) - 1.0;
-  const double centre_y = 2.0 * (double(y) + 0.5) / double(height) - 1.0;
-  const double pick_pixels = 5.0;
-  pxr::GfMatrix4d narrow(1.0);
-  narrow.SetTranslate(pxr::GfVec3d(-centre_x, -centre_y, 0.0));
-  pxr::GfMatrix4d scale(1.0);
-  scale.SetScale(pxr::GfVec3d(double(width) / pick_pixels, double(height) / pick_pixels, 1.0));
-
   pxr::HdxPickHit hit;
-  if (!pick_task_delegate_->pick(engine_.get(), view, projection * narrow * scale, hit)) {
-    return false;
+  if (!pick_task_delegate_) {
+    if (!pick_from_ids(x, y, width, height, hit)) {
+      return false;
+    }
+  }
+  else {
+    stages_apply_pending_updates();
+
+    /* The camera narrowed to the pixel: its centre moved to the origin of the image plane, then
+     * that plane scaled so that the pick image covers a few pixels around it. */
+    const double centre_x = 2.0 * (double(x) + 0.5) / double(width) - 1.0;
+    const double centre_y = 2.0 * (double(y) + 0.5) / double(height) - 1.0;
+    const double pick_pixels = 5.0;
+    pxr::GfMatrix4d narrow(1.0);
+    narrow.SetTranslate(pxr::GfVec3d(-centre_x, -centre_y, 0.0));
+    pxr::GfMatrix4d scale(1.0);
+    scale.SetScale(pxr::GfVec3d(double(width) / pick_pixels, double(height) / pick_pixels, 1.0));
+
+    if (!pick_task_delegate_->pick(engine_.get(), view, projection * narrow * scale, hit)) {
+      return false;
+    }
   }
   r_result.render_path = hit.objectId.GetString();
   /* Storm gives 0 for a prim that is no instance. */
@@ -317,6 +326,55 @@ bool Engine::pick(const pxr::GfMatrix4d &view,
                                              scene_path.GetString();
       break;
     }
+  }
+  return true;
+}
+
+bool Engine::pick_from_ids(const int x,
+                           const int y,
+                           const int width,
+                           const int height,
+                           pxr::HdxPickHit &r_hit)
+{
+  pxr::HdRenderBuffer *prim_ids = render_task_delegate_->get_aov_buffer(pxr::HdAovTokens->primId);
+  if (prim_ids == nullptr || prim_ids->GetFormat() != pxr::HdFormatInt32 ||
+      prim_ids->GetWidth() < 1 || prim_ids->GetHeight() < 1)
+  {
+    return false;
+  }
+  /* The image may be smaller than the view (a render border, a resolution scale). */
+  const auto pixel = [&](pxr::HdRenderBuffer *buffer) {
+    const size_t column = std::min(size_t(buffer->GetWidth() - 1),
+                                   size_t(double(x) / width * buffer->GetWidth()));
+    const size_t row = std::min(size_t(buffer->GetHeight() - 1),
+                                size_t(double(y) / height * buffer->GetHeight()));
+    return row * buffer->GetWidth() + column;
+  };
+  const int prim_id = static_cast<const int32_t *>(prim_ids->Map())[pixel(prim_ids)];
+  prim_ids->Unmap();
+  if (prim_id < 0) {
+    return false;
+  }
+  r_hit.objectId = render_index_->GetRprimPathFromPrimId(prim_id);
+  if (r_hit.objectId.IsEmpty()) {
+    return false;
+  }
+  if (const pxr::HdRprim *rprim = render_index_->GetRprim(r_hit.objectId)) {
+    r_hit.instancerId = rprim->GetInstancerId();
+  }
+  r_hit.instanceIndex = 0;
+  pxr::HdRenderBuffer *instance_ids = render_task_delegate_->get_aov_buffer(
+      pxr::HdAovTokens->instanceId);
+  if (instance_ids && instance_ids->GetFormat() == pxr::HdFormatInt32) {
+    r_hit.instanceIndex = std::max(
+        0, static_cast<const int32_t *>(instance_ids->Map())[pixel(instance_ids)]);
+    instance_ids->Unmap();
+  }
+  r_hit.normalizedDepth = 1.0f;
+  pxr::HdRenderBuffer *depth = render_task_delegate_->get_aov_buffer(pxr::HdAovTokens->depth);
+  if (depth && depth->GetFormat() == pxr::HdFormatFloat32) {
+    r_hit.normalizedDepth = static_cast<const float *>(depth->Map())[pixel(depth)];
+    depth->Unmap();
   }
   return true;
 }

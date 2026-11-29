@@ -122,6 +122,12 @@ class Engine {
             int height,
             PickResult &r_result);
 
+ private:
+  /* USDNODES: the hit at a pixel of the last image's id AOVs (render delegates other than Storm). */
+  bool pick_from_ids(int x, int y, int width, int height, pxr::HdxPickHit &r_hit);
+
+ public:
+
  protected:
   void stages_apply_pending_updates();
   virtual const Object *camera_object() const = 0;
