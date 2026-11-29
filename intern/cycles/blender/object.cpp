@@ -149,6 +149,108 @@ void BlenderSync::sync_object_motion_init(blender::Object &b_parent,
   }
 }
 
+PathRayVisibility BlenderSync::object_visibility(blender::ViewLayer &b_view_layer,
+                                                blender::Object &b_parent,
+                                                blender::Object &b_ob,
+                                                bool &use_holdout)
+{
+  /* Note base_parent is null for objects from the background scene. */
+  const blender::Base *base_parent = BKE_view_layer_base_find(&b_view_layer, &b_parent);
+  use_holdout = (base_parent && (base_parent->flag & blender::BASE_HOLDOUT) != 0) ||
+                ((b_parent.visibility_flag & blender::OB_HOLDOUT) != 0);
+  PathRayVisibility visibility = object_ray_visibility(b_ob);
+
+  if (&b_parent != &b_ob) {
+    visibility &= object_ray_visibility(b_parent);
+  }
+
+  /* TODO: make holdout objects on excluded layer invisible for non-camera rays. */
+#if 0
+  if (use_holdout && (layer_flag & view_layer.exclude_layer)) {
+    visibility &= ~(PATH_RAY_VISIBILITY_OBJECT_ALL & ~PATH_RAY_VISIBILITY_CAMERA);
+  }
+#endif
+
+  /* Clear camera visibility for indirect only objects. */
+  const bool use_indirect_only = !use_holdout && base_parent &&
+                                 ((base_parent->flag & blender::BASE_INDIRECT_ONLY) != 0);
+  if (use_indirect_only) {
+    visibility &= ~PATH_RAY_VISIBILITY_CAMERA;
+  }
+  return visibility;
+}
+
+void BlenderSync::sync_object_settings(Object *object,
+                                       blender::Object &b_parent,
+                                       blender::Object &b_ob,
+                                       const BObjectInfo &b_ob_info,
+                                       const bool use_holdout,
+                                       const PathRayVisibility visibility)
+{
+  blender::PointerRNA b_ob_rna_ptr = RNA_id_pointer_create(&b_ob.id);
+  blender::PointerRNA cobject = RNA_pointer_get(&b_ob_rna_ptr, "cycles");
+
+  /* holdout */
+  object->set_use_holdout(use_holdout);
+
+  object->set_visibility(visibility);
+
+  object->set_is_shadow_catcher((b_ob.visibility_flag & blender::OB_SHADOW_CATCHER) != 0 ||
+                                (b_parent.visibility_flag & blender::OB_SHADOW_CATCHER) != 0);
+
+  object->set_shadow_terminator_shading_offset(b_ob.shadow_terminator_shading_offset);
+
+  object->set_shadow_terminator_geometry_offset(b_ob.shadow_terminator_geometry_offset);
+
+  float ao_distance = get_float(cobject, "ao_distance");
+  if (ao_distance == 0.0f && &b_parent != &b_ob) {
+    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent.id);
+    blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
+    ao_distance = get_float(cparent, "ao_distance");
+  }
+  object->set_ao_distance(ao_distance);
+
+  const bool is_caustics_caster = get_boolean(cobject, "is_caustics_caster");
+  object->set_is_caustics_caster(is_caustics_caster);
+
+  const bool is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
+  object->set_is_caustics_receiver(is_caustics_receiver);
+
+  object->set_is_bake_target(b_ob_info.real_object == b_bake_target);
+
+  /* sync the asset name for Cryptomatte */
+  blender::Object *parent = b_ob.parent;
+  ustring parent_name;
+  if (parent) {
+    while (parent->parent) {
+      parent = parent->parent;
+    }
+    parent_name = BKE_id_name(parent->id);
+  }
+  else {
+    parent_name = BKE_id_name(b_ob.id);
+  }
+  object->set_asset_name(parent_name);
+
+  object->name = BKE_id_name(b_ob.id);
+  object->set_pass_id(b_ob.index);
+  const float *object_color = b_ob.color;
+  object->set_color(make_float3(object_color[0], object_color[1], object_color[2]));
+  object->set_alpha(object_color[3]);
+
+  /* Light group and linking. */
+  string lightgroup = b_ob.lightgroup ? b_ob.lightgroup->name : "";
+  if (lightgroup.empty()) {
+    lightgroup = b_parent.lightgroup ? b_parent.lightgroup->name : "";
+  }
+  object->set_lightgroup(ustring(lightgroup));
+
+  object->set_light_set_membership(BlenderLightLink::get_light_set_membership(&b_parent, b_ob));
+  object->set_receiver_light_set(BlenderLightLink::get_receiver_light_set(&b_parent, b_ob));
+  object->set_shadow_set_membership(BlenderLightLink::get_shadow_set_membership(&b_parent, b_ob));
+  object->set_blocker_shadow_set(BlenderLightLink::get_blocker_shadow_set(&b_parent, b_ob));
+}
+
 Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
                                  blender::Object &b_ob,
                                  blender::DEGObjectIterData &b_deg_iter_data,
@@ -194,31 +296,8 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   }
 
   /* Visibility flags for both parent and child. */
-  blender::PointerRNA b_ob_rna_ptr = RNA_id_pointer_create(&b_ob.id);
-  blender::PointerRNA cobject = RNA_pointer_get(&b_ob_rna_ptr, "cycles");
-  /* Note base_parent is null for objects from the background scene. */
-  const blender::Base *base_parent = BKE_view_layer_base_find(&b_view_layer, b_parent);
-  const bool use_holdout = (base_parent && (base_parent->flag & blender::BASE_HOLDOUT) != 0) ||
-                           ((b_parent->visibility_flag & blender::OB_HOLDOUT) != 0);
-  PathRayVisibility visibility = object_ray_visibility(b_ob);
-
-  if (b_parent != &b_ob) {
-    visibility &= object_ray_visibility(*b_parent);
-  }
-
-  /* TODO: make holdout objects on excluded layer invisible for non-camera rays. */
-#if 0
-  if (use_holdout && (layer_flag & view_layer.exclude_layer)) {
-    visibility &= ~(PATH_RAY_VISIBILITY_OBJECT_ALL & ~PATH_RAY_VISIBILITY_CAMERA);
-  }
-#endif
-
-  /* Clear camera visibility for indirect only objects. */
-  const bool use_indirect_only = !use_holdout && base_parent &&
-                                 ((base_parent->flag & blender::BASE_INDIRECT_ONLY) != 0);
-  if (use_indirect_only) {
-    visibility &= ~PATH_RAY_VISIBILITY_CAMERA;
-  }
+  bool use_holdout = false;
+  const PathRayVisibility visibility = object_visibility(b_view_layer, *b_parent, b_ob, use_holdout);
 
   /* Don't export completely invisible objects. */
   if (visibility == PATH_RAY_VISIBILITY_NONE) {
@@ -269,47 +348,7 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
     object_updated = true;
   }
 
-  /* holdout */
-  object->set_use_holdout(use_holdout);
-
-  object->set_visibility(visibility);
-
-  object->set_is_shadow_catcher((b_ob.visibility_flag & blender::OB_SHADOW_CATCHER) != 0 ||
-                                (b_parent->visibility_flag & blender::OB_SHADOW_CATCHER) != 0);
-
-  object->set_shadow_terminator_shading_offset(b_ob.shadow_terminator_shading_offset);
-
-  object->set_shadow_terminator_geometry_offset(b_ob.shadow_terminator_geometry_offset);
-
-  float ao_distance = get_float(cobject, "ao_distance");
-  if (ao_distance == 0.0f && b_parent != &b_ob) {
-    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
-    blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
-    ao_distance = get_float(cparent, "ao_distance");
-  }
-  object->set_ao_distance(ao_distance);
-
-  const bool is_caustics_caster = get_boolean(cobject, "is_caustics_caster");
-  object->set_is_caustics_caster(is_caustics_caster);
-
-  const bool is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
-  object->set_is_caustics_receiver(is_caustics_receiver);
-
-  object->set_is_bake_target(b_ob_info.real_object == b_bake_target);
-
-  /* sync the asset name for Cryptomatte */
-  blender::Object *parent = b_ob.parent;
-  ustring parent_name;
-  if (parent) {
-    while (parent->parent) {
-      parent = parent->parent;
-    }
-    parent_name = BKE_id_name(parent->id);
-  }
-  else {
-    parent_name = BKE_id_name(b_ob.id);
-  }
-  object->set_asset_name(parent_name);
+  sync_object_settings(object, *b_parent, b_ob, b_ob_info, use_holdout, visibility);
 
   /* object sync
    * transform comparison should not be needed, but duplis don't work perfect
@@ -317,11 +356,6 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   const bool do_sync = object->is_modified() || object_updated ||
                        (object->get_geometry() && object->get_geometry()->is_modified());
   if (do_sync) {
-    object->name = BKE_id_name(b_ob.id);
-    object->set_pass_id(b_ob.index);
-    const float *object_color = b_ob.color;
-    object->set_color(make_float3(object_color[0], object_color[1], object_color[2]));
-    object->set_alpha(object_color[3]);
     object->set_tfm(tfm);
 
     /* dupli texture coordinates and random_id */
@@ -338,18 +372,6 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
       object->set_dupli_uv(zero_float2());
       object->set_random_id(hash_uint2(hash_string(object->name.c_str()), 0));
     }
-
-    /* Light group and linking. */
-    string lightgroup = b_ob.lightgroup ? b_ob.lightgroup->name : "";
-    if (lightgroup.empty()) {
-      lightgroup = b_parent->lightgroup ? b_parent->lightgroup->name : "";
-    }
-    object->set_lightgroup(ustring(lightgroup));
-
-    object->set_light_set_membership(BlenderLightLink::get_light_set_membership(b_parent, b_ob));
-    object->set_receiver_light_set(BlenderLightLink::get_receiver_light_set(b_parent, b_ob));
-    object->set_shadow_set_membership(BlenderLightLink::get_shadow_set_membership(b_parent, b_ob));
-    object->set_blocker_shadow_set(BlenderLightLink::get_blocker_shadow_set(b_parent, b_ob));
   }
 
   sync_object_motion_init(*b_parent, b_ob, object);
@@ -464,6 +486,8 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
     /* prepare for sync */
     geometry_map.pre_sync();
     object_map.pre_sync();
+    free_instance_arrays();
+    instance_array_owners_.clear();
     procedural_map.pre_sync();
     particle_system_map.pre_sync();
     motion_times.clear();
@@ -509,6 +533,18 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
     const bool show_in_viewport = !b_v3d || BKE_object_is_visible_in_viewport(b_v3d, b_ob);
     if (show_in_viewport == false) {
       continue;
+    }
+
+    /* An owner's copies placed by its instance arrays: not as objects (plan 32). */
+    if (deg_iter_data.dupli_object_current &&
+        instance_array_owners_.find(deg_iter_data.dupli_parent) != instance_array_owners_.end())
+    {
+      continue;
+    }
+    if (!deg_iter_data.dupli_object_current && !motion &&
+        sync_instance_arrays(b_view_layer, *b_ob, culling))
+    {
+      instance_array_owners_.insert(b_ob);
     }
 
     /* Load per-object culling data. */

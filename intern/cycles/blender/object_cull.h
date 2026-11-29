@@ -16,6 +16,11 @@ class BlenderObjectCulling {
   BlenderObjectCulling(Scene *scene, blender::Scene &b_scene);
 
   void init_object(Scene *scene, blender::Object &b_ob);
+  /* The scene culls objects by camera or distance (instance arrays then leave the copies as they are). */
+  bool enabled() const
+  {
+    return use_scene_camera_cull_ || use_scene_distance_cull_;
+  }
   bool test(Scene *scene, blender::Object &b_ob, const Transform &tfm);
 
  private:

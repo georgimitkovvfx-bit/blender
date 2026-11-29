@@ -84,9 +84,10 @@ BlenderSync::BlenderSync(blender::RenderEngine &b_engine,
 
 BlenderSync::~BlenderSync()
 {
-#ifdef WITH_CYCLES_USD_STAGE
-  /* Its nodes leave the scene now, before the scene goes: locked, as a viewport may still render. */
+  /* Their nodes leave the scene now, before the scene goes: locked, as a viewport may still render. */
   const thread_scoped_lock lock(scene->mutex);
+  free_instance_arrays();
+#ifdef WITH_CYCLES_USD_STAGE
   free_usd_stage();
 #endif
 }

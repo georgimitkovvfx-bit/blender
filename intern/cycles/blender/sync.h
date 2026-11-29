@@ -39,6 +39,8 @@ class Shader;
 class ShaderGraph;
 class TaskPool;
 struct UsdStageSync;
+struct BlenderInstanceArrays;
+class BlenderObjectCulling;
 
 class BlenderSync {
  public:
@@ -281,6 +283,24 @@ class BlenderSync {
   Session *session_ = nullptr;
   /* USD proxies (usd_stage.cpp): the stage of the add-on's proxy layer in this scene, or null. */
   UsdStageSync *usd_stage_ = nullptr;
+  /* Geometry Nodes instances as instance arrays (instance_arrays.cpp, USD Nodes plan 32): the arrays and prototypes
+   * made this sync, and the owners whose copies the object loop skips. */
+  BlenderInstanceArrays *instance_arrays_ = nullptr;
+  set<const blender::Object *> instance_array_owners_;
+  bool instance_arrays_enabled() const;
+  bool sync_instance_arrays(blender::ViewLayer &b_view_layer, blender::Object &b_ob, BlenderObjectCulling &culling);
+  void free_instance_arrays();
+  /* What a copy of `b_ob` placed by `b_parent` renders with (sync_object and the instance arrays' prototypes). */
+  PathRayVisibility object_visibility(blender::ViewLayer &b_view_layer,
+                                      blender::Object &b_parent,
+                                      blender::Object &b_ob,
+                                      bool &use_holdout);
+  void sync_object_settings(Object *object,
+                            blender::Object &b_parent,
+                            blender::Object &b_ob,
+                            const BObjectInfo &b_ob_info,
+                            bool use_holdout,
+                            PathRayVisibility visibility);
   void sync_usd_stage(const blender::Scene &b_scene, float frame);
   void free_usd_stage();
   bool preview;
