@@ -122,6 +122,15 @@ class Engine {
             int height,
             PickResult &r_result);
 
+  /* USDNODES: render delegates other than Storm are picked from their id AOVs, which they render
+   * only when asked: Hydra Cycles keeps two attributes an object for them (about 520 B an
+   * instance in its plan 28 › C3), far too much to pay in every viewport of a huge scene. Off until
+   * something picks. True when the ids are being rendered already (a pick can be answered). */
+  bool pick_ids_enable();
+
+ protected:
+  bool pick_ids_ = false;
+
  private:
   /* USDNODES: the hit at a pixel of the last image's id AOVs (render delegates other than Storm). */
   bool pick_from_ids(int x, int y, int width, int height, pxr::HdxPickHit &r_hit);

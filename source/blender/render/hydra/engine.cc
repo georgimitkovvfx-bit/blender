@@ -330,6 +330,16 @@ bool Engine::pick(const pxr::GfMatrix4d &view,
   return true;
 }
 
+bool Engine::pick_ids_enable()
+{
+  if (pick_task_delegate_) {
+    return true; /* Storm has its pick task. */
+  }
+  const bool were = pick_ids_;
+  pick_ids_ = true;
+  return were;
+}
+
 bool Engine::pick_from_ids(const int x,
                            const int y,
                            const int width,

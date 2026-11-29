@@ -341,6 +341,18 @@ static PyObject *engine_selection_set_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* USDNODES: ask the engine to make picking possible (plan 29 › C). Storm always can: True. Other
+ * render delegates render their id AOVs from now on, which costs memory; False the first time —
+ * the ids are in the image after the next draws — and True afterwards. */
+static PyObject *engine_pick_enable_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  if (!PyArg_ParseTuple(args, "O:engine_pick_enable", &pyengine)) {
+    return nullptr;
+  }
+  return PyBool_FromLong(static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->pick_ids_enable());
+}
+
 static PyObject *cache_or_get_image_file_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pycontext, *pyimage;
@@ -376,6 +388,7 @@ static PyMethodDef methods[] = {
     {"engine_stage_remove", engine_stage_remove_func, METH_VARARGS, ""},
     {"engine_stage_time", engine_stage_time_func, METH_VARARGS, ""},
     {"engine_pick", engine_pick_func, METH_VARARGS, ""},
+    {"engine_pick_enable", engine_pick_enable_func, METH_VARARGS, ""},
     {"engine_selection_set", engine_selection_set_func, METH_VARARGS, ""},
 
     {"cache_or_get_image_file", cache_or_get_image_file_func, METH_VARARGS, ""},
