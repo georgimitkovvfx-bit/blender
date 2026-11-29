@@ -43,7 +43,10 @@ struct SceneLock {
 
 class HdCyclesSession final : public PXR_NS::HdRenderParam {
  public:
-  HdCyclesSession(CCL_NS::Session *session_, const bool keep_nodes);
+  /* `embedded`: the host's own sync holds the scene lock and owns the scene's world, background, integrator and
+   * light sets; the delegate only adds and removes its prims (USD Nodes ADR 0087 › F2: a stage inside Blender's
+   * Cycles). */
+  HdCyclesSession(CCL_NS::Session *session_, const bool keep_nodes, const bool embedded = false);
   HdCyclesSession(const CCL_NS::SessionParams &params, const CCL_NS::SceneParams &scene_params);
   ~HdCyclesSession() override;
 
@@ -86,6 +89,31 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   void TagLightLinking()
   {
     _lightLinkingDirty = true;
+  }
+  /* Prototype objects of instance arrays (USD Nodes ADR 0082 › E1): outside the scene's objects, they get their light
+   * and shadow link sets as objects do, and the placements copy them. Scene locked. */
+  void AddPrototype(CCL_NS::Object *prototype)
+  {
+    _prototypes.insert(prototype);
+    _lightLinkingDirty = true;
+  }
+  void RemovePrototype(CCL_NS::Object *prototype)
+  {
+    _prototypes.erase(prototype);
+  }
+
+  /* cycles:instance_arrays (default on): instanced prims as instance arrays, placed by Cycles, instead of one object
+   * per instance made here. Off: the per-instance objects everywhere (to compare). */
+  bool UseInstanceArrays() const
+  {
+    return _useInstanceArrays;
+  }
+  /* True when it changed: the rprims then need a resync. */
+  bool SetUseInstanceArrays(const bool use)
+  {
+    const bool changed = use != _useInstanceArrays;
+    _useInstanceArrays = use;
+    return changed;
   }
 
   double GetStageMetersPerUnit() const
@@ -389,8 +417,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _aovBindings;
   }
 
-  // Returns true when the primvar AOVs changed: materials then need to be rebuilt, and geometry
-  // to export the primvars.
+  // Returns true when the primvar or ID AOVs changed: materials then need to be rebuilt, and
+  // geometry to export the primvars and IDs.
   bool SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
 
   // Primvar AOVs as (Cycles pass name, primvar name): every shader writes the primvar to the pass
@@ -399,12 +427,21 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
     return _primvarAovs;
   }
 
-  // Primvar AOVs of a render settings prim, synced before shaders are built, with the scene
-  // locked. The active render settings are used, or all of them when none is active (husk).
-  void SetRenderSettingsPrimvarAovs(
-      const PXR_NS::SdfPath &id,
-      bool active,
-      std::vector<std::pair<std::string, std::string>> &&primvarAovs);
+  // The ID AOVs (primId, instanceId) the render pass binds or the render settings ask for:
+  // shaders write them only then, so objects carry their IDs only then (an attribute and its map
+  // per instance).
+  const std::vector<PXR_NS::TfToken> &GetIdAovs() const
+  {
+    return _idAovs;
+  }
+
+  // Primvar and ID AOVs of a render settings prim, synced before shaders are built (husk binds
+  // its AOVs after), with the scene locked. The active render settings are used, or all of them
+  // when none is active (husk).
+  void SetRenderSettingsAovs(const PXR_NS::SdfPath &id,
+                             bool active,
+                             std::vector<std::pair<std::string, std::string>> &&primvarAovs,
+                             std::vector<PXR_NS::TfToken> &&idAovs);
 
   // Rebuild the default surface shader with the primvar AOVs, with the scene locked: the graph
   // of the material override if given, else clay for the "clay" override, else displayColor
@@ -419,6 +456,10 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   // Primvar a render var reads: source type "primvar" or a "primvars:<name>" source name, unless
   // it is a Cycles pass (Karma's "st" is the UV pass). Empty if none.
   static std::string GetPrimvar(const std::string &sourceName, const PXR_NS::TfToken &sourceType);
+
+  // The ID AOV (primId, instanceId) a render var's source name is, Karma's "ray:primid" the
+  // primId. Empty if none.
+  static PXR_NS::TfToken GetIdAov(const PXR_NS::TfToken &sourceName);
 
   // Name of the Cycles pass holding an AOV, which can be shared with other AOVs
   std::string GetPassName(const PXR_NS::TfToken &aovName) const;
@@ -485,6 +526,7 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
 
   CCL_NS::Session *session;
   bool keep_nodes;
+  bool embedded = false;
 
   std::atomic<bool> resyncMaterials = false;
   std::atomic<bool> resyncRprims = false;
@@ -525,6 +567,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   std::unordered_map<std::string,
                      std::vector<std::pair<const CCL_NS::Object *, PXR_NS::VtArray<PXR_NS::TfToken>>>>
       _instanceCategories;
+  std::set<CCL_NS::Object *> _prototypes;
+  bool _useInstanceArrays = true;
   bool _lightLinkingDirty = false;
   std::map<CCL_NS::Light *, WorldMaterial> _worldMaterials;
   void SetLightShader(CCL_NS::Light *light, CCL_NS::Shader *shader);
@@ -577,8 +621,13 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
   PXR_NS::HdRenderPassAovBindingVector _aovBindings;
   std::unordered_map<PXR_NS::TfToken, std::string, PXR_NS::TfToken::HashFunctor> _passNames;
   std::vector<std::pair<std::string, std::string>> _primvarAovs;
-  std::map<PXR_NS::SdfPath, std::pair<bool, std::vector<std::pair<std::string, std::string>>>>
-      _renderSettingsPrimvarAovs;
+  std::vector<PXR_NS::TfToken> _idAovs;
+  struct RenderSettingsAovs {
+    bool active = false;
+    std::vector<std::pair<std::string, std::string>> primvarAovs;
+    std::vector<PXR_NS::TfToken> idAovs;
+  };
+  std::map<PXR_NS::SdfPath, RenderSettingsAovs> _renderSettingsAovs;
   // Render settings prim: (active, has a motion pass)
   std::map<PXR_NS::SdfPath, std::pair<bool, bool>> _motionPassSettings;
   bool _motionPassBound = false;

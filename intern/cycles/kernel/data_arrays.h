@@ -27,6 +27,21 @@ KERNEL_DATA_ARRAY(Transform, object_motion_pass)
 KERNEL_DATA_ARRAY(DecomposedTransform, object_motion)
 KERNEL_DATA_ARRAY(uint, object_flag)
 KERNEL_DATA_ARRAY(uint, object_prim_offset)
+/* nested instancing (USD Nodes ADR 0082 › E2) */
+KERNEL_DATA_ARRAY(KernelObjectInstance, object_instance)
+KERNEL_DATA_ARRAY(KernelInstanceLevel, instance_levels)
+KERNEL_DATA_ARRAY(Transform, instance_transforms)
+KERNEL_DATA_ARRAY(float, instance_colors)
+KERNEL_DATA_ARRAY(DecomposedTransform, instance_motion)
+/* Cycles' own BVH: each element's inverse transform (the innermost level's with the object's own), and per level the
+ * root of the BVH inside its elements (the next level's, or the geometry's) (ADR 0082 › E3) */
+KERNEL_DATA_ARRAY(Transform, instance_inverse_transforms)
+KERNEL_DATA_ARRAY(int, instance_bvh_roots)
+/* per-placement attributes (ATTR_ELEMENT_INSTANCE) */
+KERNEL_DATA_ARRAY(KernelInstanceAttribute, instance_attributes)
+KERNEL_DATA_ARRAY(float, instance_attribute_values)
+/* the light tree emitters of emissive nested placements (KernelObjectInstance::light_offset) */
+KERNEL_DATA_ARRAY(uint, instance_light_to_tree)
 
 /* cameras */
 KERNEL_DATA_ARRAY(DecomposedTransform, camera_motion)

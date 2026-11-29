@@ -34,6 +34,8 @@ class ObjectManager;
 
 /* Object */
 
+class InstanceArray;
+
 class Object : public Node {
  public:
   NODE_DECLARE
@@ -77,6 +79,22 @@ class Object : public Node {
 
   /* Set during device update. */
   bool intersects_volume;
+
+  /* Nested instancing (USD Nodes ADR 0082 › E2): the root instance array placing this object at every placement,
+   * set by InstanceExpansion. Its own transform is then its prototype's, and the kernel composes the levels'. */
+  const InstanceArray *instance_root = nullptr;
+  /* Its levels' first entry in the kernel's instance_levels (InstanceExpansion::device_update), for the BVH. */
+  int instance_levels_offset = -1;
+  /* Its per-placement attributes (instance primvars, instanceId): name, entry in the kernel's instance_attributes,
+   * floats per element (InstanceExpansion::device_update), for the attribute maps. */
+  struct InstanceAttributeRef {
+    ustring name;
+    int index;
+    int width;
+  };
+  vector<InstanceAttributeRef> instance_attribute_refs;
+  /* An emissive nested object: its placements' first entry in the kernel's instance_light_to_tree, else -1. */
+  int instance_light_offset = -1;
 
   /* Specifies the position of the object in scene->objects and
    * in the device vectors. Gets set in device_update. */

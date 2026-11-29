@@ -19,6 +19,7 @@
 #include "hydra/session.h"
 #include "scene/camera.h"
 #include "scene/film.h"
+#include "scene/instance.h"
 #include "scene/object.h"
 #include "scene/shader.h"
 #include "scene/pass.h"
@@ -37,6 +38,9 @@
 #endif
 
 #include <pxr/base/plug/registry.h>
+#include <pxr/usd/sdr/registry.h>
+#include <pxr/usd/sdr/shaderNode.h>
+#include <pxr/usd/sdr/shaderProperty.h>
 #include <pxr/imaging/hd/legacyTaskFactory.h>
 #include <pxr/imaging/hd/legacyTaskSchema.h>
 #include <pxr/imaging/hd/mergingSceneIndex.h>
@@ -71,8 +75,14 @@
 #  include <openvdb/openvdb.h>
 #endif
 
-#include <sys/resource.h>
-#include <unistd.h>
+#ifdef _WIN32
+#  include "util/windows.h"
+#  include <psapi.h>
+#  include <stdlib.h>
+#else
+#  include <sys/resource.h>
+#  include <unistd.h>
+#endif
 
 #include <OpenImageIO/imageio.h>
 
@@ -191,6 +201,9 @@ const std::unordered_map<std::string, LayerInfo> kLayers = {
     {"uv", {"UV", "UVA"}},
     {"object_index", {"Object Index", "X"}},
     {"material_index", {"Material Index", "X"}},
+    /* Hydra's ID AOVs: -1 for the background and for a prim without instancer (kIdAovs) */
+    {"primId", {"Prim ID", "X"}},
+    {"instanceId", {"Instance ID", "X"}},
     {"diffuse_direct", {"Diffuse Direct", "RGB"}},
     {"diffuse_indirect", {"Diffuse Indirect", "RGB"}},
     {"diffuse_color", {"Diffuse Color", "RGB"}},
@@ -208,6 +221,8 @@ const std::unordered_map<std::string, LayerInfo> kLayers = {
     {"shadow_catcher", {"Shadow Catcher", "RGB"}},
 };
 const char *const kViewLayer = "ViewLayer";
+/* Their passes hold the ID plus one (HdCyclesMaterial::AddIdAOVs), as the Hydra render buffers convert them. */
+const char *const kIdAovs[] = {"primId", "instanceId"};
 
 struct Layer {
   string pass;     /* Cycles pass name (the AOV name) */
@@ -382,6 +397,11 @@ class LayerOutputDriver : public OutputDriver {
       if (!tile.get_pass_pixels(layer.pass, count, buffer.data())) {
         printf("CYCLES_USD_RENDER_NOTE no pixels for pass %s\n", layer.pass.c_str());
       }
+      if (std::find(std::begin(kIdAovs), std::end(kIdAovs), layer.pass) != std::end(kIdAovs)) {
+        for (float &value : buffer) {
+          value -= 1.0f;
+        }
+      }
       /* Cycles' buffers are bottom-up, images top-down. */
       for (int y = 0; y < height; ++y) {
         const float *src = buffer.data() + size_t(height - 1 - y) * width * count;
@@ -499,20 +519,36 @@ struct Options {
   int threads = 0;
   string bvh = "auto";
   string texture_cache;      /* "", off, on (use .tx files), auto (and make missing ones) */
-  string texture_cache_path; /* "" → ~/.cache/cycles_usd_render/tx */
+  string texture_cache_path; /* "" → ~/.cache/cycles_usd_render/tx (Windows: %LOCALAPPDATA%/cycles_usd_render/tx) */
   int texture_limit = -1;    /* pixels, 0 = none; -1 → the stage's cycles:texture_limit */
   bool skip_existing = false;
   bool prepare_textures = false;
   bool stats = false;
   bool cycles_defaults = false;
+  bool shaders = false;
   DisplayImage display; /* for .png / .jpg images */
 };
 
 long peak_mb()
 {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS counters = {};
+  GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+  return long(counters.PeakWorkingSetSize / (1024 * 1024));
+#else
   rusage usage;
   getrusage(RUSAGE_SELF, &usage);
   return usage.ru_maxrss / 1024;
+#endif
+}
+
+void set_env(const char *name, const std::string &value)
+{
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  setenv(name, value.c_str(), 1);
+#endif
 }
 
 /* "image.####.exr" → "image.0012.exr". */
@@ -561,7 +597,7 @@ void usage()
 {
   printf(
       "usage: cycles_usd_render <file.usd> <image (#### for the frame)> [--frames 1-24] [--camera /path]\n"
-      "         [--resolution 1280x720] [--samples N] [--device CPU|CUDA] [--threads N] [--bvh auto|static|dynamic]\n"
+      "         [--resolution 1280x720] [--samples N] [--device CPU|CUDA|OPTIX|CUDA+CPU|OPTIX+CPU] [--threads N] [--bvh auto|static|dynamic]\n"
       "         [--texture-cache off|on|auto] [--texture-cache-path DIR] [--texture-limit PIXELS]\n"
       "         [--skip-existing] [--prepare-textures] [--stats] [--cycles-defaults]\n"
       "         [--display sRGB] [--view AgX] [--look None] [--exposure 0] [--gamma 1] [--dither 1] [--quality 90]\n"
@@ -571,7 +607,8 @@ void usage()
       "  --skip-existing     frames whose image exists are not rendered again (resumable sequences, farm retries)\n"
       "  --prepare-textures  make the .tx texture cache for the first frame and exit (before a farm render)\n"
       "  --stats             print Cycles' scene update times per frame (where the time goes)\n"
-      "  --cycles-defaults   Cycles' own integrator defaults, not Blender's (bounces, filter glossy, adaptive)\n");
+      "  --cycles-defaults   Cycles' own integrator defaults, not Blender's (bounces, filter glossy, adaptive)\n"
+      "  --shaders           print Cycles' shader nodes in USD's shader registry (Sdr) as JSON, and exit\n");
   exit(1);
 }
 
@@ -635,6 +672,9 @@ Options parse(int argc, const char **argv)
     else if (arg == "--cycles-defaults") {
       o.cycles_defaults = true;
     }
+    else if (arg == "--shaders") {
+      o.shaders = true;
+    }
     else if (arg == "--display") {
       o.display.display = value();
     }
@@ -663,6 +703,9 @@ Options parse(int argc, const char **argv)
       positional.push_back(arg);
     }
   }
+  if (o.shaders && positional.empty()) {
+    return o;
+  }
   if (positional.size() != 2) {
     usage();
   }
@@ -671,9 +714,66 @@ Options parse(int argc, const char **argv)
   return o;
 }
 
+/* --shaders: Cycles' nodes in USD's shader registry, as JSON (what hosts and USD's validation see). */
+void print_shaders()
+{
+  SdrRegistry &registry = SdrRegistry::GetInstance();
+  const auto json_string = [](const string &text) {
+    string out = "\"";
+    for (const char c : text) {
+      out += c == '"' || c == '\\' ? string("\\") + c : string(1, c);
+    }
+    return out + "\"";
+  };
+  printf("{\n");
+  const SdrIdentifierVec ids = registry.GetShaderNodeIdentifiers(TfToken("cycles"));
+  bool first = true;
+  for (const SdrIdentifier &id : ids) {
+    const SdrShaderNodeConstPtr node = registry.GetShaderNodeByIdentifier(id);
+    if (!node) {
+      continue;
+    }
+    printf("%s %s: {\"label\": %s, \"category\": %s, \"context\": %s, \"inputs\": {",
+           first ? "" : ",\n",
+           json_string(id.GetString()).c_str(),
+           json_string(node->GetLabel().GetString()).c_str(),
+           json_string(node->GetCategory().GetString()).c_str(),
+           json_string(node->GetContext().GetString()).c_str());
+    first = false;
+    const auto properties = [&](const SdrTokenVec &names, const bool output) {
+      bool firstProperty = true;
+      for (const TfToken &name : names) {
+        const SdrShaderPropertyConstPtr property = output ? node->GetShaderOutput(name) : node->GetShaderInput(name);
+        printf("%s%s: %s",
+               firstProperty ? "" : ", ",
+               json_string(name.GetString()).c_str(),
+               json_string(property->GetTypeAsSdfType().GetSdfType().GetAsToken().GetString()).c_str());
+        firstProperty = false;
+      }
+    };
+    properties(node->GetShaderInputNames(), false);
+    printf("}, \"outputs\": {");
+    properties(node->GetShaderOutputNames(), true);
+    printf("}}");
+  }
+  printf("\n}\n");
+}
+
+/* CPU, CUDA or OPTIX, or a GPU type with the CPU too ("CUDA+CPU", "OPTIX+CPU"; Blender's and Houdini's "use CPU too"). */
 DeviceInfo choose_device(const string &name)
 {
-  const DeviceTypeMask mask = name == "CUDA" ? DEVICE_MASK_CUDA : DEVICE_MASK_CPU;
+  uint mask = 0;
+  vector<string> parts;
+  string_split(parts, name, "+");
+  for (const string &part : parts) {
+    mask |= part == "CUDA"  ? DEVICE_MASK_CUDA :
+            part == "OPTIX" ? DEVICE_MASK_OPTIX :
+            part == "CPU"   ? DEVICE_MASK_CPU :
+                              0;
+  }
+  if (mask == 0 || (mask & DEVICE_MASK_CUDA && mask & DEVICE_MASK_OPTIX)) {
+    fail("unknown device " + name + " (CPU, CUDA, OPTIX, CUDA+CPU or OPTIX+CPU)");
+  }
   const vector<DeviceInfo> devices = Device::available_devices(mask);
   if (devices.empty()) {
     fail("no " + name + " device");
@@ -706,12 +806,20 @@ SdfPath choose_camera(const UsdStageRefPtr &stage, const UsdRenderSettings &sett
  * <plugin>/usd and <plugin>/usd_plugins. */
 std::filesystem::path plugin_folder()
 {
+#ifdef _WIN32
+  wchar_t buffer[32768];
+  const DWORD length = GetModuleFileNameW(nullptr, buffer, DWORD(std::size(buffer)));
+  if (length == 0 || length >= std::size(buffer)) {
+    fail("cannot find the executable's folder");
+  }
+#else
   char buffer[4096];
   const ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
   if (length <= 0) {
     fail("cannot find the executable's folder");
   }
   buffer[length] = '\0';
+#endif
   return std::filesystem::path(buffer).parent_path().parent_path();
 }
 
@@ -727,14 +835,31 @@ int render(const Options &o)
     log_level_set(level); /* Cycles' own log: "info", "debug" … */
   }
   const std::filesystem::path plugin = plugin_folder();
-  path_init((plugin / "hdCycles" / "resources").string());
+  const std::filesystem::path resources = plugin / "hdCycles" / "resources";
+  path_init(resources.string());
+  /* Cycles' OSL shaders: the bundle's (hdcycles-blender) are in the plugin's resources, this repository's own install
+   * has them at its root (install/shader); without them OSL has none of Cycles' nodes. Only the shader folder: the
+   * install root's lib/ would be taken for precompiled GPU kernels. */
+  if (!getenv("CYCLES_SHADER_PATH") && !std::filesystem::exists(resources / "shader") &&
+      std::filesystem::exists(plugin / "shader"))
+  {
+    set_env("CYCLES_SHADER_PATH", (plugin / "shader").string());
+  }
   const std::filesystem::path ocio = plugin / "colormanagement" / "config.ocio";
   if (!getenv("OCIO") && std::filesystem::exists(ocio)) {
     /* Blender's colour management (sRGB, Linear Rec.709, AgX …): texture colour spaces resolve as in Blender. */
-    setenv("OCIO", ocio.c_str(), 1);
+    set_env("OCIO", ocio.string());
   }
   PlugRegistry::GetInstance().RegisterPlugins(
       std::vector<std::string>{(plugin / "usd").string(), (plugin / "usd_plugins").string()});
+  /* Cycles' shader registry (Sdr, hydra/registry.h): the delegate is linked in, its plugin folder not registered. */
+  if (const std::filesystem::path sdr = plugin / "hydra" / "sdrCycles" / "resources"; std::filesystem::exists(sdr)) {
+    PlugRegistry::GetInstance().RegisterPlugins(sdr.string());
+  }
+  if (o.shaders) {
+    print_shaders();
+    return 0;
+  }
   const bool display_image = is_display_image(o.image);
   DisplayImage display = o.display;
   if (display_image) {
@@ -786,10 +911,15 @@ int render(const Options &o)
   scene_params.auto_texture_cache = texture_cache == "auto";
   scene_params.texture_cache_path = o.texture_cache_path;
   if (scene_params.texture_cache_path.empty()) {
+#ifdef _WIN32
+    const char *home = getenv("LOCALAPPDATA");
+    scene_params.texture_cache_path = (std::filesystem::path(home ? home : ".") / "cycles_usd_render" / "tx").string();
+#else
     const char *home = getenv("XDG_CACHE_HOME");
     scene_params.texture_cache_path = home ? string(home) + "/cycles_usd_render/tx" :
                                              string(getenv("HOME") ? getenv("HOME") : "/tmp") +
                                                  "/.cache/cycles_usd_render/tx";
+#endif
   }
   if (scene_params.auto_texture_cache) {
     std::error_code error;
@@ -802,6 +932,14 @@ int render(const Options &o)
   }
   scene_params.texture_limit = std::max(0, texture_limit);
   scene_params.texture_resolution = 1.0f;
+  /* The shading system is fixed when the scene is made, before the delegate reads the stage's settings (it only
+   * warns that cycles:shading_system applies to a new render). OSL runs on the CPU. */
+  if (VtValue::Cast<bool>(stage_setting("cycles:shading_system")).GetWithDefault(false)) {
+    if (session_params.device.type != DEVICE_CPU) {
+      fail("cycles:shading_system (OSL) needs --device CPU");
+    }
+    scene_params.shadingsystem = SHADINGSYSTEM_OSL;
+  }
 
   /* Static BVH by default, sequences too: Embree's medium / high build quality traces faster than the dynamic one's
    * low quality (M: ~20 %, L: ~8 % a frame with the rebuild). A static BVH bakes single-user transforms into the
@@ -1117,6 +1255,13 @@ int render(const Options &o)
            synced,
            time_dt() - frame_started,
            peak_mb());
+    /* The objects instance arrays placed (USD Nodes ADR 0082 › E1), for tests and benchmarks. */
+    if (const InstanceExpansion *expansion = InstanceExpansion::find(session->scene.get())) {
+      printf("CYCLES_USD_RENDER_INSTANCES placed %zu nested %zu (%zu instances)\n",
+             expansion->num_placements(),
+             expansion->num_nested(),
+             expansion->num_nested_placements());
+    }
     printf("CYCLES_USD_RENDER_MEMORY frame %g device_mb %zu device_peak_mb %zu\n",
            frame,
            session->device->stats.mem_used >> 20,
