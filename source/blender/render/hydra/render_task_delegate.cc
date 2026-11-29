@@ -143,8 +143,11 @@ void RenderTaskDelegate::add_aov(pxr::TfToken const &aov_key)
     CLOG_ERROR(LOG_HYDRA_RENDER, "Invalid AOV: %s", aov_key.GetText());
     return;
   }
-  if (!ELEM(
-          pxr::HdGetComponentFormat(aov_desc.format), pxr::HdFormatFloat32, pxr::HdFormatFloat16))
+  /* USDNODES: integers too, for the id AOVs picking reads (plan 29 › C). */
+  if (!ELEM(pxr::HdGetComponentFormat(aov_desc.format),
+            pxr::HdFormatFloat32,
+            pxr::HdFormatFloat16,
+            pxr::HdFormatInt32))
   {
     CLOG_WARN(LOG_HYDRA_RENDER,
               "Unsupported data format %s for AOV %s",
