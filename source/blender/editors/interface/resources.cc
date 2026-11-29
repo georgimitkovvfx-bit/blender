@@ -156,6 +156,7 @@ const uchar *get_color_ptr(const bTheme *btheme, int spacetype, int colorid)
           ts = &btheme->space_text;
           break;
         case SPACE_OUTLINER:
+        case SPACE_USD_STAGE: /* USDNODES: a tree of prims, coloured as the Outliner. */
           ts = &btheme->space_outliner;
           break;
         case SPACE_INFO:
