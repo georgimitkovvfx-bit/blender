@@ -287,8 +287,9 @@ void ViewportEngine::render()
 
   render_task_delegate_->add_aov(pxr::HdAovTokens->color);
   render_task_delegate_->add_aov(pxr::HdAovTokens->depth);
-  if (!pick_task_delegate_ && !stages_.empty()) {
-    /* USDNODES: render delegates without Storm's pick task are picked from their id AOVs. */
+  if (!pick_task_delegate_ && pick_ids_ && !stages_.empty()) {
+    /* USDNODES: render delegates without Storm's pick task are picked from their id AOVs, once a
+     * pick has asked for them (#Engine::pick_ids_enable). */
     render_task_delegate_->add_aov(pxr::HdAovTokens->primId);
     render_task_delegate_->add_aov(pxr::HdAovTokens->instanceId);
   }
