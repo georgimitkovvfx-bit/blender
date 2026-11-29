@@ -82,6 +82,7 @@ _modules = [
     "space_node",
     "space_outliner",
     "space_project",
+    "space_usd_stage",
     "space_properties",
     "space_sequencer",
     "space_spreadsheet",

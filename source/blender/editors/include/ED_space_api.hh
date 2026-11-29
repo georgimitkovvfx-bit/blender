@@ -42,6 +42,8 @@ void ED_spacetype_console();
 void ED_spacetype_userpref();
 void ED_spacetype_clip();
 void ED_spacetype_project();
+/** USDNODES: the USD Stage editor. */
+void ED_spacetype_usd_stage();
 void ED_spacetype_statusbar();
 void ED_spacetype_topbar();
 

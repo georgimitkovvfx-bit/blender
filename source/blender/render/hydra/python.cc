@@ -420,7 +420,7 @@ PyObject *BPyInit_hydra()
    * ask `"name" in _bpy_hydra.features` instead of checking versions; official Blender has no such
    * attribute. A name is added by the commit that adds the feature. */
   PyObject *features = PyFrozenSet_New(nullptr);
-  for (const char *name : {"stage", "viewport_depth", "pick", "selection", "tree_view"}) {
+  for (const char *name : {"stage", "viewport_depth", "pick", "selection", "tree_view", "stage_editor"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);

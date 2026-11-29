@@ -179,6 +179,12 @@ const EnumPropertyItem rna_enum_space_type_items[] = {
      ICON_SPREADSHEET,
      "Spreadsheet",
      "Explore geometry data in a table"},
+    /* USDNODES */
+    {SPACE_USD_STAGE,
+     "USD_STAGE",
+     ICON_OUTLINER,
+     "USD Stage",
+     "What add-ons show of a USD stage: its prims, their details"},
     {SPACE_USERPREF,
      "PREFERENCES",
      ICON_PREFERENCES,
@@ -825,6 +831,8 @@ static StructRNA *rna_Space_refine(PointerRNA *ptr)
       return RNA_SpaceSpreadsheet;
     case SPACE_PROJECT:
       return RNA_SpaceProject;
+    case SPACE_USD_STAGE: /* USDNODES */
+      return RNA_SpaceUSDStage;
 
       /* Currently no type info. */
     case SPACE_SCRIPT:
@@ -9802,6 +9810,15 @@ static void rna_def_space_project(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Active Section", "Choose the category of options to display");
 }
 
+/* USDNODES: the USD Stage editor (editors/space_usd_stage). */
+static void rna_def_space_usd_stage(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "SpaceUSDStage", "Space");
+  RNA_def_struct_sdna(srna, "SpaceUSDStage");
+  RNA_def_struct_ui_text(
+      srna, "Space USD Stage", "USD Stage editor space data: the panels add-ons register for it");
+}
+
 void RNA_def_space(BlenderRNA *brna)
 {
   rna_def_space(brna);
@@ -9831,6 +9848,7 @@ void RNA_def_space(BlenderRNA *brna)
   rna_def_space_clip(brna);
   rna_def_space_spreadsheet(brna);
   rna_def_space_project(brna);
+  rna_def_space_usd_stage(brna);
 }
 
 }  // namespace blender
