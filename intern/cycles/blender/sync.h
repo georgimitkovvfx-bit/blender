@@ -38,6 +38,7 @@ class Scene;
 class Shader;
 class ShaderGraph;
 class TaskPool;
+struct UsdStageSync;
 
 class BlenderSync {
  public:
@@ -55,6 +56,12 @@ class BlenderSync {
   void tag_update();
 
   void set_bake_target(blender::Object &b_object);
+
+  /* The session the USD proxies' stage is synced into (USD Nodes ADR 0087 › F2). */
+  void set_session(Session *session)
+  {
+    session_ = session;
+  }
 
   /* sync */
   void sync_recalc(blender::Depsgraph &b_depsgraph,
@@ -271,6 +278,11 @@ class BlenderSync {
   BlenderViewportParameters viewport_parameters;
 
   Scene *scene;
+  Session *session_ = nullptr;
+  /* USD proxies (usd_stage.cpp): the stage of the add-on's proxy layer in this scene, or null. */
+  UsdStageSync *usd_stage_ = nullptr;
+  void sync_usd_stage(const blender::Scene &b_scene, float frame);
+  void free_usd_stage();
   bool preview;
   bool use_adaptive_subdivision = false;
   bool use_developer_ui;

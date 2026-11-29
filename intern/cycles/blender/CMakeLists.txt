@@ -34,6 +34,7 @@ set(SRC
   shader.cpp
   sync.cpp
   texture_cache.cpp
+  usd_stage.cpp
   viewport.cpp
   volume.cpp
 
@@ -93,6 +94,12 @@ set(ADDON_FILES
   addon/ui.py
   addon/version_update.py
 )
+
+# USD proxies (USD Nodes ADR 0087 › F2): the add-on's proxy layer rendered through the Hydra delegate, embedded.
+if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
+  add_definitions(-DWITH_CYCLES_USD_STAGE)
+  list(APPEND LIB PRIVATE cycles_hydra)
+endif()
 
 if(WITH_CYCLES_DEVICE_HIP)
   add_definitions(-DWITH_HIP)
