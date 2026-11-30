@@ -175,6 +175,25 @@ static pxr::VtValue get_setting_val(PyObject *pyval)
   else if (PyUnicode_Check(pyval)) {
     val = std::string(PyUnicode_AsUTF8(pyval));
   }
+  else if (PyTuple_Check(pyval) && ELEM(PyTuple_GET_SIZE(pyval), 3, 4)) {
+    /* USDNODES: a colour or vector setting (e.g. Cycles' `cycles:integrator:preview_color`), feature
+     * "render_setting_vectors"; anything but numbers leaves the value empty, as before. */
+    float values[4];
+    const Py_ssize_t size = PyTuple_GET_SIZE(pyval);
+    for (Py_ssize_t i = 0; i < size; i++) {
+      PyObject *item = PyTuple_GET_ITEM(pyval, i);
+      if (!PyFloat_Check(item) && !PyLong_Check(item)) {
+        return val;
+      }
+      values[i] = float(PyFloat_AsDouble(item));
+    }
+    if (size == 3) {
+      val = pxr::GfVec3f(values[0], values[1], values[2]);
+    }
+    else {
+      val = pxr::GfVec4f(values[0], values[1], values[2], values[3]);
+    }
+  }
   return val;
 }
 
@@ -500,7 +519,8 @@ PyObject *BPyInit_hydra()
                            "cycles_usd_proxies",
                            "viewport_engine",
                            "viewport_looks",
-                           "render_tags"}) {
+                           "render_tags",
+                           "render_setting_vectors"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
