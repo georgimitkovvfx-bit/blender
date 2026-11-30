@@ -5,6 +5,7 @@
 #include "engine.hh"
 
 #include <pxr/base/plug/plugin.h>
+#include <pxr/base/tf/errorMark.h>
 #include <pxr/base/plug/registry.h>
 #include <pxr/imaging/hd/flatteningSceneIndex.h>
 #include <pxr/imaging/hd/renderBuffer.h>
@@ -75,7 +76,21 @@ Engine::Engine(RenderEngine *bl_engine, const std::string &render_delegate_name)
     throw std::runtime_error("Cannot create render delegate: " + render_delegate_name_);
   }
 
-  render_index_.reset(pxr::HdRenderIndex::New(render_delegate_.Get(), hd_drivers));
+  {
+    /* USDNODES: once a #UsdImagingGLEngine exists in the process (USD Nodes' Live draws with one
+     * from Python), USD 26.08 runs its scene index callback for every renderer's render index and
+     * posts a coding error for one it did not make ("Did not find appSceneIndices instance for"),
+     * handing the scene index back unchanged. Ours is not its own: that error is dropped, any
+     * other is reported when the mark ends. */
+    const pxr::TfErrorMark mark;
+    render_index_.reset(pxr::HdRenderIndex::New(render_delegate_.Get(), hd_drivers));
+    pxr::TfDiagnosticMgr &diagnostics = pxr::TfDiagnosticMgr::GetInstance();
+    for (auto error = mark.GetBegin(); error != diagnostics.GetErrorEnd();) {
+      error = error->GetCommentary().find("Did not find appSceneIndices instance") != std::string::npos ?
+                  diagnostics.EraseError(error) :
+                  std::next(error);
+    }
+  }
   free_camera_delegate_ = std::make_unique<io::hydra::CameraDelegate>(
       render_index_.get(), pxr::SdfPath::AbsoluteRootPath().AppendElementString("freeCamera"));
 
