@@ -26,7 +26,14 @@
  * - `context_menu(layout, id)`: fills the row's context menu;
  * - `set_selected(id, selected)`: rows can be selected together (Ctrl / Shift click, box select
  *   with B or a drag): Blender changed a row's selection, the delegate owns that state
- *   (`children()`'s `selected`). `_bpy_tree_view.multiselect` says this Blender has it.
+ *   (`children()`'s `selected`). `_bpy_tree_view.multiselect` says this Blender has it;
+ * - `drop(dragged_id, target_id, location)` and `drop_tooltip(dragged_id, target_id, location)`:
+ *   rows can be dragged onto rows of the same view. `drop_tooltip` says what a drop would do, ""
+ *   when it cannot be dropped there (location "" while Blender only asks whether at all);
+ *   `drop` does it. Locations are "INTO", and "BEFORE" / "AFTER" when the delegate has
+ *   `reorder = True`. A drag carries the row's id as a string (`WM_DRAG_STRING`) marked with the
+ *   view's name, so other strings and other views' rows are not taken. `_bpy_tree_view.drag_drop`
+ *   says this Blender has it.
  * A row's label names it among its siblings (as a prim's name does): Blender matches the rows of
  * one draw with those of the last by it.
  */
@@ -48,6 +55,11 @@
 #include "UI_interface_layout.hh"
 #include "UI_resources.hh"
 #include "UI_tree_view.hh"
+
+#include "MEM_guardedalloc.h"
+
+#include "WM_api.hh"
+#include "WM_types.hh"
 
 #include "bpy_capi_utils.hh"
 #include "bpy_rna.hh"
@@ -94,6 +106,86 @@ class EventScope {
 };
 
 class PyTreeView;
+
+/* Marks a drag of a Python tree view's row: then the view's name and the row's id, a line each. */
+constexpr const char *DRAG_MARK = "_bpy_tree_view\n";
+
+std::string drag_payload(const std::string &view_name, const std::string &id)
+{
+  return std::string(DRAG_MARK) + view_name + "\n" + id;
+}
+
+/* The id of a row of the view named `view_name` that `drag` carries, if it carries one. */
+std::optional<std::string> dragged_id(const wmDrag &drag, const std::string &view_name)
+{
+  if (drag.type != WM_DRAG_STRING) {
+    return std::nullopt;
+  }
+  const std::string &payload = WM_drag_get_string(&drag);
+  const std::string head = std::string(DRAG_MARK) + view_name + "\n";
+  if (payload.compare(0, head.size(), head) != 0) {
+    return std::nullopt;
+  }
+  return payload.substr(head.size());
+}
+
+const char *location_name(const ui::DropLocation location)
+{
+  switch (location) {
+    case ui::DropLocation::Into:
+      return "INTO";
+    case ui::DropLocation::Before:
+      return "BEFORE";
+    case ui::DropLocation::After:
+      return "AFTER";
+  }
+  return "";
+}
+
+class PyDragController : public ui::AbstractViewItemDragController {
+ private:
+  std::string payload_;
+
+ public:
+  PyDragController(ui::AbstractView &view, std::string payload)
+      : AbstractViewItemDragController(view), payload_(std::move(payload))
+  {
+  }
+
+  std::optional<eWM_DragDataType> get_drag_type() const override
+  {
+    return WM_DRAG_STRING;
+  }
+
+  void *create_drag_data() const override
+  {
+    /* Freed by the window manager with the drag (`MEM_delete` of a `std::string`). */
+    return MEM_new<std::string>(__func__, payload_);
+  }
+};
+
+class PyDropTarget : public ui::TreeViewItemDropTarget {
+ private:
+  PyTreeView &view_;
+  std::string id_;
+
+ public:
+  PyDropTarget(ui::AbstractTreeViewItem &item,
+               PyTreeView &view,
+               std::string id,
+               const ui::DropBehavior behavior)
+      : TreeViewItemDropTarget(item, behavior), view_(view), id_(std::move(id))
+  {
+  }
+
+  bool can_drop(const wmDrag &drag, const char ** /*r_disabled_hint*/) const override;
+  std::string drop_tooltip(const ui::DragInfo &drag_info) const override;
+  bool on_drop(bContext *C, const ui::DragInfo &drag_info) const override;
+
+ private:
+  /* The delegate's `drop_tooltip()`, "" when it says no or fails. */
+  std::string tooltip(const std::string &dragged, const char *location) const;
+};
 
 /* Keeps a closed row with children openable: Blender shows the arrow of rows that have child
  * items, and the real children are only asked for once the row is open. */
@@ -161,6 +253,8 @@ class PyTreeItem : public ui::AbstractTreeViewItem {
   }
 
   void set_selected(bool select) override;
+  std::unique_ptr<ui::AbstractViewItemDragController> create_drag_controller() const override;
+  std::unique_ptr<ui::TreeViewItemDropTarget> create_drop_target() override;
 };
 
 class PyTreeView : public ui::AbstractTreeView {
@@ -169,14 +263,41 @@ class PyTreeView : public ui::AbstractTreeView {
   PyObject *delegate_;
   /* Of the draw that builds the tree; not kept for later. */
   const bContext *draw_context_ = nullptr;
+  std::string name_;
+  bool drag_drop_ = false;
+  bool reorder_ = false;
 
  public:
-  PyTreeView(PyObject *delegate, const bContext *C) : delegate_(delegate), draw_context_(C)
+  PyTreeView(PyObject *delegate, const bContext *C, std::string name)
+      : delegate_(delegate), draw_context_(C), name_(std::move(name))
   {
     Py_INCREF(delegate_);
     if (PyObject_HasAttrString(delegate_, "set_selected")) {
       allow_multiselect_items();
     }
+    drag_drop_ = PyObject_HasAttrString(delegate_, "drop") &&
+                 PyObject_HasAttrString(delegate_, "drop_tooltip");
+    if (drag_drop_) {
+      PyObject *reorder = PyObject_GetAttrString(delegate_, "reorder");
+      reorder_ = reorder != nullptr && PyObject_IsTrue(reorder) == 1;
+      Py_XDECREF(reorder);
+      PyErr_Clear();
+    }
+  }
+
+  const std::string &name() const
+  {
+    return name_;
+  }
+
+  bool drag_drop() const
+  {
+    return drag_drop_;
+  }
+
+  bool reorder() const
+  {
+    return reorder_;
   }
 
   ~PyTreeView() override
@@ -306,6 +427,73 @@ void PyTreeItem::set_selected(const bool select)
   PyGILState_Release(gilstate);
 }
 
+std::unique_ptr<ui::AbstractViewItemDragController> PyTreeItem::create_drag_controller() const
+{
+  if (!view_.drag_drop()) {
+    return {};
+  }
+  return std::make_unique<PyDragController>(view_, drag_payload(view_.name(), id_));
+}
+
+std::unique_ptr<ui::TreeViewItemDropTarget> PyTreeItem::create_drop_target()
+{
+  if (!view_.drag_drop()) {
+    return {};
+  }
+  return std::make_unique<PyDropTarget>(
+      *this,
+      view_,
+      id_,
+      view_.reorder() ? ui::DropBehavior::ReorderAndInsert : ui::DropBehavior::Insert);
+}
+
+std::string PyDropTarget::tooltip(const std::string &dragged, const char *location) const
+{
+  const PyGILState_STATE gilstate = PyGILState_Ensure();
+  std::string text;
+  PyObject *result = PyObject_CallMethod(
+      view_.delegate(), "drop_tooltip", "sss", dragged.c_str(), id_.c_str(), location);
+  if (result != nullptr && PyUnicode_Check(result)) {
+    if (const char *utf8 = PyUnicode_AsUTF8(result)) {
+      text = utf8;
+    }
+  }
+  Py_XDECREF(result);
+  report_error();
+  PyGILState_Release(gilstate);
+  return text;
+}
+
+bool PyDropTarget::can_drop(const wmDrag &drag, const char ** /*r_disabled_hint*/) const
+{
+  const std::optional<std::string> dragged = dragged_id(drag, view_.name());
+  return dragged && !tooltip(*dragged, "").empty();
+}
+
+std::string PyDropTarget::drop_tooltip(const ui::DragInfo &drag_info) const
+{
+  const std::optional<std::string> dragged = dragged_id(drag_info.drag_data, view_.name());
+  return dragged ? tooltip(*dragged, location_name(drag_info.drop_location)) : "";
+}
+
+bool PyDropTarget::on_drop(bContext *C, const ui::DragInfo &drag_info) const
+{
+  const std::optional<std::string> dragged = dragged_id(drag_info.drag_data, view_.name());
+  if (!dragged || C == nullptr) {
+    return false;
+  }
+  const EventScope scope(*C);
+  PyObject *result = PyObject_CallMethod(view_.delegate(),
+                                         "drop",
+                                         "sss",
+                                         dragged->c_str(),
+                                         id_.c_str(),
+                                         location_name(drag_info.drop_location));
+  const bool done = result != nullptr && PyObject_IsTrue(result) == 1;
+  Py_XDECREF(result);
+  return done;
+}
+
 void PyTreeItem::build_context_menu(bContext &C, ui::Layout &column) const
 {
   const EventScope scope(C);
@@ -348,7 +536,7 @@ PyObject *template_func(PyObject * /*self*/, PyObject *args, PyObject *kwds)
   }
   ui::Layout &layout = *static_cast<ui::Layout *>(layout_ptr->data);
 
-  auto view = std::make_unique<PyTreeView>(delegate, C);
+  auto view = std::make_unique<PyTreeView>(delegate, C, name);
   PyTreeView *py_view = view.get();
   ui::AbstractTreeView *tree_view = ui::block_add_view(*layout.block(), name, std::move(view));
   tree_view->set_default_rows(std::max(1, rows));
@@ -385,6 +573,7 @@ PyObject *BPyInit_tree_view()
   /* Rows may be selected together (`set_selected`, the rows' `selected`): add-ons ask before using it. */
   if (mod != nullptr) {
     PyModule_AddObjectRef(mod, "multiselect", Py_True);
+    PyModule_AddObjectRef(mod, "drag_drop", Py_True);
   }
   return mod;
 }
