@@ -1544,6 +1544,27 @@ static IDProperty **rna_View3DShading_idprops(PointerRNA *ptr)
   return &shading->prop;
 }
 
+/* USDNODES: a viewport given its own engine keeps its shading as the look the engine shows and is
+ * Rendered by it from now on; one whose own engine is taken away gets that look back as its
+ * shading (whatever the scene's engine offers). */
+static void rna_3DViewShading_render_engine_set(PointerRNA *ptr, const char *value)
+{
+  View3DShading *shading = static_cast<View3DShading *>(ptr->data);
+  const bool had_own_engine = ED_view3d_shading_has_own_engine(shading);
+  STRNCPY(shading->render_engine, value);
+  const bool has_own_engine = ED_view3d_shading_has_own_engine(shading);
+  if (has_own_engine && !had_own_engine) {
+    shading->render_engine_shading = shading->type;
+    shading->type = OB_RENDER;
+  }
+  else if (had_own_engine && !has_own_engine) {
+    if (shading->render_engine_shading) {
+      shading->type = shading->render_engine_shading;
+    }
+    shading->render_engine_shading = eDrawType(0);
+  }
+}
+
 /* USDNODES: another engine draws this viewport now: free its engine. */
 static void rna_3DViewShading_render_engine_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
@@ -5236,6 +5257,7 @@ static void rna_def_space_view3d_shading(BlenderRNA *brna)
   /* USDNODES: the viewport's own engine (USD Nodes plan 29 > H). */
   prop = RNA_def_property(srna, "render_engine", PROP_STRING, PROP_NONE);
   RNA_def_property_string_sdna(prop, nullptr, "render_engine");
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_3DViewShading_render_engine_set");
   RNA_def_property_ui_text(prop,
                            "Render Engine",
                            "The render engine drawing this viewport in every shading (its "
