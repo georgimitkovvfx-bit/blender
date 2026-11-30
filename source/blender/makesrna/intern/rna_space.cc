@@ -1544,6 +1544,26 @@ static IDProperty **rna_View3DShading_idprops(PointerRNA *ptr)
   return &shading->prop;
 }
 
+/* USDNODES: another engine draws this viewport now: free its engine. */
+static void rna_3DViewShading_render_engine_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  ID *id = ptr->owner_id;
+  if (GS(id->name) != ID_SCR) {
+    return;
+  }
+  View3DShading *shading = static_cast<View3DShading *>(ptr->data);
+  bScreen *screen = id_cast<bScreen *>(ptr->owner_id);
+  for (ScrArea &area : screen->areabase) {
+    for (SpaceLink &sl : area.spacedata) {
+      if (sl.spacetype == SPACE_VIEW3D && &((View3D *)&sl)->shading == shading) {
+        ED_render_engine_area_exit(bmain, &area);
+        ED_area_tag_redraw(&area);
+        return;
+      }
+    }
+  }
+}
+
 static void rna_3DViewShading_type_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   ID *id = ptr->owner_id;
@@ -5194,6 +5214,17 @@ static void rna_def_space_view3d_shading(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Shader AOV Name", "Name of the active Shader AOV");
   RNA_def_property_flag(prop, PROP_HIDDEN);
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  /* USDNODES: the viewport's own engine (USD Nodes plan 29 > H). */
+  prop = RNA_def_property(srna, "render_engine", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "render_engine");
+  RNA_def_property_ui_text(prop,
+                           "Render Engine",
+                           "The render engine of this viewport's Rendered shading (its identifier); "
+                           "empty: the scene's");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(
+      prop, NC_SPACE | ND_SPACE_VIEW3D | NS_VIEW3D_SHADING, "rna_3DViewShading_render_engine_update");
 
   prop = RNA_def_property(srna, "use_compositor", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "use_compositor");

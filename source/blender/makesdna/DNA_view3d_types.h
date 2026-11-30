@@ -640,6 +640,9 @@ struct View3DShading {
   /* Render pass displayed in the viewport. Is an `eScenePassType` where one bit is set */
   int render_pass = SCE_PASS_COMBINED;
   char aov_name[64] = "";
+  /** USDNODES: the render engine of this viewport's Rendered shading (#RenderEngineType.idname); empty: the
+   * scene's. */
+  char render_engine[32] = "";
 
   struct IDProperty *prop = nullptr;
   void *_pad2 = nullptr;

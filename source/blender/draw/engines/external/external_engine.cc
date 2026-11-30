@@ -223,7 +223,8 @@ class Instance : public DrawEngine {
     draw_ctx = DRW_context_get();
     const bool engine_provides_depth =
         draw_ctx->v3d != nullptr &&
-        (ED_view3d_engine_type(draw_ctx->scene, draw_ctx->v3d->shading.type)->flag &
+        /* USDNODES */ (ED_view3d_engine_type(
+             draw_ctx->scene, draw_ctx->v3d->shading.type, draw_ctx->v3d)->flag &
          RE_WRITE_VIEWPORT_DEPTH);
     do_prepass = !engine_provides_depth &&
                  DRW_render_check_grease_pencil(draw_ctx->depsgraph, draw_ctx->v3d);
@@ -249,8 +250,8 @@ class Instance : public DrawEngine {
   {
     RegionView3D *rv3d = draw_ctx->rv3d;
     ARegion *region = draw_ctx->region;
-    RenderEngineType *engine_type = ED_view3d_engine_type(draw_ctx->scene,
-                                                          draw_ctx->v3d->shading.type);
+    RenderEngineType *engine_type = ED_view3d_engine_type(
+        draw_ctx->scene, draw_ctx->v3d->shading.type, draw_ctx->v3d); /* USDNODES */
 
     if (engine_type->flag & RE_WRITE_VIEWPORT_DEPTH) {
       draw::command::StateSet::set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH |

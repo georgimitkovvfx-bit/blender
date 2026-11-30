@@ -1622,13 +1622,19 @@ static void view3d_draw_view(const bContext *C, ARegion *region)
   DRW_draw_view(C);
 }
 
-RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype)
+RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype, const View3D *v3d)
 {
   /*
    * Temporary viewport draw modes until we have a proper system.
    * all modes are done in the draw manager, except external render
    * engines like Cycles.
    */
+  /* USDNODES: the viewport's own engine (USD Nodes' USD mode, plan 29 > H). */
+  if (v3d && drawtype == OB_RENDER && v3d->shading.render_engine[0] &&
+      RE_engines_is_registered(v3d->shading.render_engine))
+  {
+    return RE_engines_find(v3d->shading.render_engine);
+  }
   RenderEngineType *type = RE_engines_find(scene->r.engine);
   if (drawtype == OB_MATERIAL && (type->flag & RE_USE_EEVEE_VIEWPORT)) {
     return RE_engines_find(RE_engine_id_BLENDER_EEVEE);
@@ -1718,7 +1724,7 @@ void ED_view3d_draw_offscreen(Depsgraph *depsgraph,
 {
   using namespace blender::draw;
   RegionView3D *rv3d = static_cast<RegionView3D *>(region->regiondata);
-  RenderEngineType *engine_type = ED_view3d_engine_type(scene, drawtype);
+  RenderEngineType *engine_type = ED_view3d_engine_type(scene, drawtype, v3d); /* USDNODES */
 
   /* Store `orig` variables. */
   struct {
@@ -2759,9 +2765,10 @@ void ED_scene_draw_fps(const Scene *scene, int xoffset, int *yoffset)
 /** \name Calculate Render Border
  * \{ */
 
-static bool view3d_main_region_do_render_draw(const Scene *scene)
+/* USDNODES: the viewport's own engine. */
+static bool view3d_main_region_do_render_draw(const Scene *scene, const View3D *v3d)
 {
-  RenderEngineType *type = RE_engines_find(scene->r.engine);
+  RenderEngineType *type = ED_view3d_engine_type(scene, OB_RENDER, v3d);
   return (type && type->view_update && type->view_draw);
 }
 
@@ -2771,7 +2778,7 @@ bool ED_view3d_calc_render_border(
   const RegionView3D *rv3d = static_cast<const RegionView3D *>(region->regiondata);
 
   /* Test if there is a 3d view rendering. */
-  if (v3d->shading.type != OB_RENDER || !view3d_main_region_do_render_draw(scene)) {
+  if (v3d->shading.type != OB_RENDER || !view3d_main_region_do_render_draw(scene, v3d)) {
     return false;
   }
 

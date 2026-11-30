@@ -426,7 +426,8 @@ PyObject *BPyInit_hydra()
                            "selection",
                            "tree_view",
                            "stage_editor",
-                           "cycles_usd_proxies"}) {
+                           "cycles_usd_proxies",
+                           "viewport_engine"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);

@@ -1120,7 +1120,13 @@ RV3DMatrixStore *ED_view3d_mats_rv3d_backup(RegionView3D *rv3d);
 void ED_view3d_mats_rv3d_restore(RegionView3D *rv3d, RV3DMatrixStore *rv3dmat);
 void ED_view3D_mats_rv3d_free(RV3DMatrixStore *rv3d_mat);
 
-RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype);
+/**
+ * The engine drawing a viewport of \a drawtype shading. USDNODES: with \a v3d, its Rendered shading's own engine
+ * (`View3DShading.render_engine`) when it names a registered one.
+ */
+RenderEngineType *ED_view3d_engine_type(const Scene *scene,
+                                        int drawtype,
+                                        const View3D *v3d = nullptr);
 
 bool ED_view3d_context_activate(bContext *C);
 /**
