@@ -38,7 +38,9 @@ namespace blender::render::hydra {
 
 CLG_LOGREF_DECLARE_GLOBAL(LOG_HYDRA_RENDER, "hydra.render");
 
-Engine::Engine(RenderEngine *bl_engine, const std::string &render_delegate_name)
+Engine::Engine(RenderEngine *bl_engine,
+               const std::string &render_delegate_name,
+               const pxr::HdRenderSettingsMap &delegate_settings)
     : render_delegate_name_(render_delegate_name), bl_engine_(bl_engine)
 {
   pxr::HdRendererPluginRegistry &registry = pxr::HdRendererPluginRegistry::GetInstance();
@@ -70,7 +72,8 @@ Engine::Engine(RenderEngine *bl_engine, const std::string &render_delegate_name)
 
     hd_drivers.push_back(&hgi_driver_);
   }
-  render_delegate_ = registry.CreateRenderDelegate(pxr::TfToken(render_delegate_name_));
+  render_delegate_ = registry.CreateRenderDelegate(pxr::TfToken(render_delegate_name_),
+                                                  delegate_settings);
 
   if (!render_delegate_) {
     throw std::runtime_error("Cannot create render delegate: " + render_delegate_name_);
