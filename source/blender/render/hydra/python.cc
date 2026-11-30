@@ -346,6 +346,67 @@ static PyObject *engine_set_repr_func(PyObject * /*self*/, PyObject *args)
 
 /* USDNODES: the render tags drawn and picked — USD's purposes: "geometry" (default), "render",
  * "proxy", "guide" (plan 29 › H). */
+/* USDNODES: a render setting's value for Python: a bool, a number, a string or a tuple of 3 / 4
+ * numbers; nullptr for any other type. */
+static PyObject *setting_to_py(const pxr::VtValue &value)
+{
+  if (value.IsHolding<bool>()) {
+    return PyBool_FromLong(value.UncheckedGet<bool>());
+  }
+  if (value.IsHolding<int>()) {
+    return PyLong_FromLong(value.UncheckedGet<int>());
+  }
+  if (value.IsHolding<unsigned int>()) {
+    return PyLong_FromUnsignedLong(value.UncheckedGet<unsigned int>());
+  }
+  if (value.IsHolding<int64_t>()) {
+    return PyLong_FromLongLong(value.UncheckedGet<int64_t>());
+  }
+  if (value.IsHolding<float>()) {
+    return PyFloat_FromDouble(value.UncheckedGet<float>());
+  }
+  if (value.IsHolding<double>()) {
+    return PyFloat_FromDouble(value.UncheckedGet<double>());
+  }
+  if (value.IsHolding<std::string>()) {
+    return PyUnicode_FromString(value.UncheckedGet<std::string>().c_str());
+  }
+  if (value.IsHolding<pxr::TfToken>()) {
+    return PyUnicode_FromString(value.UncheckedGet<pxr::TfToken>().GetText());
+  }
+  if (value.IsHolding<pxr::GfVec3f>()) {
+    const pxr::GfVec3f &v = value.UncheckedGet<pxr::GfVec3f>();
+    return Py_BuildValue("(ddd)", double(v[0]), double(v[1]), double(v[2]));
+  }
+  return nullptr;
+}
+
+/* USDNODES: (key, name, default) of each of the delegate's settings whose default is a value
+ * Python can hold (feature "render_setting_descriptors", USD Nodes plan 29 > I5). */
+static PyObject *engine_render_setting_descriptors_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  if (!PyArg_ParseTuple(args, "O:engine_render_setting_descriptors", &pyengine)) {
+    return nullptr;
+  }
+  const Engine *engine = static_cast<const Engine *>(PyLong_AsVoidPtr(pyengine));
+  PyObject *list = PyList_New(0);
+  if (engine == nullptr) {
+    return list;
+  }
+  for (const pxr::HdRenderSettingDescriptor &descriptor : engine->render_setting_descriptors()) {
+    PyObject *value = setting_to_py(descriptor.defaultValue);
+    if (value == nullptr) {
+      continue;
+    }
+    PyObject *item = Py_BuildValue(
+        "(ssN)", descriptor.key.GetText(), descriptor.name.c_str(), value);
+    PyList_Append(list, item);
+    Py_DECREF(item);
+  }
+  return list;
+}
+
 static PyObject *engine_set_render_tags_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pyengine, *pytags;
@@ -499,6 +560,10 @@ static PyMethodDef methods[] = {
     {"engine_set_repr", engine_set_repr_func, METH_VARARGS, ""},         /* USDNODES */
     {"engine_headlight", engine_headlight_func, METH_VARARGS, ""},       /* USDNODES */
     {"engine_set_render_tags", engine_set_render_tags_func, METH_VARARGS, ""}, /* USDNODES */
+    {"engine_render_setting_descriptors",
+     engine_render_setting_descriptors_func,
+     METH_VARARGS,
+     ""}, /* USDNODES */
     {"engine_pick", engine_pick_func, METH_VARARGS, ""},
     {"engine_pick_enable", engine_pick_enable_func, METH_VARARGS, ""},
     {"engine_selection_set", engine_selection_set_func, METH_VARARGS, ""},
@@ -543,7 +608,8 @@ PyObject *BPyInit_hydra()
                            "viewport_looks",
                            "render_tags",
                            "render_setting_vectors",
-                           "engine_create_settings"}) {
+                           "engine_create_settings",
+                           "render_setting_descriptors"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);

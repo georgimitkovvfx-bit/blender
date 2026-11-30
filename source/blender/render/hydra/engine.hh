@@ -84,6 +84,13 @@ class Engine {
          const pxr::HdRenderSettingsMap &delegate_settings = {});
   virtual ~Engine() = default;
 
+  /* USDNODES: the render delegate's settings, as it describes them (feature
+   * "render_setting_descriptors", USD Nodes plan 29 > I5). */
+  pxr::HdRenderSettingDescriptorList render_setting_descriptors() const
+  {
+    return render_delegate_->GetRenderSettingDescriptors();
+  }
+
   void sync(Depsgraph *depsgraph, bContext *context);
   virtual void render() = 0;
 
