@@ -53,7 +53,7 @@ void RenderTaskDelegate::publish_task()
 {
   const pxr::HdRprimCollection collection(pxr::HdTokens->geometry,
                                           pxr::HdReprSelector(repr_)); /* USDNODES */
-  const pxr::TfTokenVector render_tags = {pxr::HdRenderTagTokens->geometry};
+  const pxr::TfTokenVector &render_tags = render_tags_; /* USDNODES */
 
   pxr::HdContainerDataSourceHandle task_ds =
       pxr::HdLegacyTaskSchema::Builder()
@@ -81,6 +81,16 @@ void RenderTaskDelegate::set_repr(pxr::TfToken const &repr)
   repr_ = repr;
   publish_task();
   task_scene_index_->DirtyPrims({{task_id_, pxr::HdLegacyTaskSchema::GetCollectionLocator()}});
+}
+
+void RenderTaskDelegate::set_render_tags(pxr::TfTokenVector const &tags)
+{
+  if (tags.empty() || tags == render_tags_) {
+    return;
+  }
+  render_tags_ = tags;
+  publish_task();
+  task_scene_index_->DirtyPrims({{task_id_, pxr::HdLegacyTaskSchema::GetRenderTagsLocator()}});
 }
 
 void RenderTaskDelegate::dirty_task_params()

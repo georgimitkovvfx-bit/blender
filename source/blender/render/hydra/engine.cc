@@ -274,6 +274,16 @@ void Engine::set_repr(const std::string &repr)
   }
 }
 
+void Engine::set_render_tags(const pxr::TfTokenVector &tags)
+{
+  if (render_task_delegate_) {
+    render_task_delegate_->set_render_tags(tags);
+  }
+  if (pick_task_delegate_) {
+    pick_task_delegate_->set_render_tags(tags);
+  }
+}
+
 void Engine::set_headlight(const bool enabled)
 {
   if (light_tasks_delegate_) {

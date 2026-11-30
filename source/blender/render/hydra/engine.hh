@@ -100,6 +100,8 @@ class Engine {
   /* USDNODES: how the viewport's render task draws geometry: a Hydra repr ("smoothHull",
    * "refinedWire", "wireOnSurf", ...). Storm draws them; other render delegates ignore it. */
   void set_repr(const std::string &repr);
+  /* USDNODES: the render tags (USD purposes) drawn and picked (plan 29 > H). */
+  void set_render_tags(const pxr::TfTokenVector &tags);
   /* USDNODES: a light at the camera (Storm only; plan 29 > H). */
   void set_headlight(bool enabled);
 
