@@ -40,6 +40,7 @@
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
+#include "RNA_prototypes.hh" /* USDNODES */
 
 #include "ED_screen.hh"
 #include "ED_transform.hh"
@@ -1319,30 +1320,45 @@ static wmOperatorStatus toggle_shading_exec(bContext *C, wmOperator *op)
   ScrArea *area = CTX_wm_area(C);
   const eDrawType type = eDrawType(RNA_enum_get(op->ptr, "type"));
 
+  /* USDNODES: a viewport drawn by its own engine toggles the shading its buttons show, through
+   * RNA (the engine's add-on hears of it). */
+  PointerRNA shading_ptr = RNA_pointer_create_discrete(
+      &CTX_wm_screen(C)->id, RNA_View3DShading, &v3d->shading);
+  const bool own_engine = ED_view3d_shading_has_own_engine(&v3d->shading);
+  eDrawType shown = own_engine ? eDrawType(RNA_enum_get(&shading_ptr, "type")) : v3d->shading.type;
+
   if (type == OB_SOLID) {
-    if (v3d->shading.type != type) {
-      v3d->shading.type = type;
+    if (shown != type) {
+      shown = type;
     }
-    else if (v3d->shading.type == OB_WIRE) {
-      v3d->shading.type = OB_SOLID;
+    else if (shown == OB_WIRE) {
+      shown = OB_SOLID;
     }
     else {
-      v3d->shading.type = OB_WIRE;
+      shown = OB_WIRE;
     }
   }
   else {
     eDrawType *prev_type = ((type == OB_WIRE) ? &v3d->shading.prev_type_wire :
                                                 &v3d->shading.prev_type);
-    if (v3d->shading.type == type) {
+    if (shown == type) {
       if (*prev_type == type || !ELEM(*prev_type, OB_WIRE, OB_SOLID, OB_MATERIAL, OB_RENDER)) {
         *prev_type = OB_SOLID;
       }
-      v3d->shading.type = *prev_type;
+      shown = *prev_type;
     }
     else {
-      *prev_type = v3d->shading.type;
-      v3d->shading.type = type;
+      *prev_type = shown;
+      shown = type;
     }
+  }
+  if (own_engine) {
+    PropertyRNA *prop = RNA_struct_find_property(&shading_ptr, "type");
+    RNA_property_enum_set(&shading_ptr, prop, shown);
+    RNA_property_update(C, &shading_ptr, prop);
+  }
+  else {
+    v3d->shading.type = shown;
   }
 
   ED_view3d_shade_update(bmain, v3d, area);

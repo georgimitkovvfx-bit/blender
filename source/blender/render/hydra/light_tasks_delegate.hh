@@ -50,8 +50,14 @@ class LightTasksDelegate {
   pxr::HdTaskSharedPtr skydome_task();
   void set_camera(pxr::SdfPath const &camera_id);
   void set_viewport(pxr::GfVec4d const &viewport);
+  /* USDNODES: a light at the camera, as usdview's default lighting (a viewport's look, plan 29 >
+   * H). */
+  void set_headlight(bool enabled);
 
  private:
+  pxr::SdfPath headlight_id_;
+  bool headlight_ = false;
+
   void publish_simple_task();
   void publish_skydome_task();
 

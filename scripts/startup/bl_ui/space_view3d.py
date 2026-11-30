@@ -6762,6 +6762,13 @@ class VIEW3D_PT_shading(Panel):
         layout.label(text="Viewport Shading")
 
 
+def _shading_own_engine(context):
+    # USDNODES: a viewport drawn by its own render engine (`View3DShading.render_engine`, USD Nodes'
+    # USD mode): Blender's shading options do not apply, the engine's add-on draws its own.
+    space = context.space_data
+    return space is not None and space.type == 'VIEW_3D' and bool(getattr(space.shading, "render_engine", ""))
+
+
 class VIEW3D_PT_shading_lighting(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'HEADER'
@@ -6770,6 +6777,8 @@ class VIEW3D_PT_shading_lighting(Panel):
 
     @classmethod
     def poll(cls, context):
+        if _shading_own_engine(context):  # USDNODES
+            return False
         shading = VIEW3D_PT_shading.get_shading(context)
         if shading.type in {'SOLID', 'MATERIAL'}:
             return True
@@ -6890,6 +6899,10 @@ class VIEW3D_PT_shading_color(Panel):
     bl_label = "Color"
     bl_parent_id = "VIEW3D_PT_shading"
 
+    @classmethod
+    def poll(cls, context):
+        return not _shading_own_engine(context)  # USDNODES
+
     def _draw_color_type(self, context):
         layout = self.layout
         shading = VIEW3D_PT_shading.get_shading(context)
@@ -6933,7 +6946,7 @@ class VIEW3D_PT_shading_options(Panel):
     @classmethod
     def poll(cls, context):
         shading = VIEW3D_PT_shading.get_shading(context)
-        return shading.type in {'WIREFRAME', 'SOLID'}
+        return shading.type in {'WIREFRAME', 'SOLID'} and not _shading_own_engine(context)  # USDNODES
 
     def draw(self, context):
         layout = self.layout
@@ -7084,7 +7097,7 @@ class VIEW3D_PT_shading_render_pass(Panel):
 
     @classmethod
     def poll(cls, context):
-        return (
+        return not _shading_own_engine(context) and (  # USDNODES
             (context.space_data.shading.type == 'MATERIAL') or
             (context.engine in cls.COMPAT_ENGINES and context.space_data.shading.type == 'RENDERED')
         )
@@ -7105,7 +7118,7 @@ class VIEW3D_PT_shading_compositor(Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.space_data.shading.type in {'MATERIAL', 'RENDERED'}
+        return context.space_data.shading.type in {'MATERIAL', 'RENDERED'} and not _shading_own_engine(context)
 
     def draw(self, context):
         shading = context.space_data.shading

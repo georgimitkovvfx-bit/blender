@@ -257,6 +257,30 @@ bool Engine::stage_time(const std::string &key, const double time_code)
   return true;
 }
 
+bool Engine::stage_lights(const std::string &key, const bool enabled)
+{
+  auto it = stages_.find(key);
+  if (it == stages_.end()) {
+    return false;
+  }
+  it->second->set_lights(enabled);
+  return true;
+}
+
+void Engine::set_repr(const std::string &repr)
+{
+  if (render_task_delegate_) {
+    render_task_delegate_->set_repr(pxr::TfToken(repr));
+  }
+}
+
+void Engine::set_headlight(const bool enabled)
+{
+  if (light_tasks_delegate_) {
+    light_tasks_delegate_->set_headlight(enabled);
+  }
+}
+
 bool Engine::selection_set(const std::string &key, const pxr::SdfPathVector &paths)
 {
   auto it = stages_.find(key);

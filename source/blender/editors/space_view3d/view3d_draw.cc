@@ -1622,6 +1622,12 @@ static void view3d_draw_view(const bContext *C, ARegion *region)
   DRW_draw_view(C);
 }
 
+bool ED_view3d_shading_has_own_engine(const View3DShading *shading)
+{
+  /* USDNODES: see ED_view3d.hh. */
+  return shading->render_engine[0] && RE_engines_is_registered(shading->render_engine);
+}
+
 RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype, const View3D *v3d)
 {
   /*
@@ -1630,9 +1636,7 @@ RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype, const 
    * engines like Cycles.
    */
   /* USDNODES: the viewport's own engine (USD Nodes' USD mode, plan 29 > H). */
-  if (v3d && drawtype == OB_RENDER && v3d->shading.render_engine[0] &&
-      RE_engines_is_registered(v3d->shading.render_engine))
-  {
+  if (v3d && drawtype == OB_RENDER && ED_view3d_shading_has_own_engine(&v3d->shading)) {
     return RE_engines_find(v3d->shading.render_engine);
   }
   RenderEngineType *type = RE_engines_find(scene->r.engine);

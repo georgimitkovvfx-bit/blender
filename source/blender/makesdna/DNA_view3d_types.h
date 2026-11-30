@@ -611,7 +611,10 @@ struct View3DShading {
   /** When to preview the compositor output in the viewport. */
   View3DShadingUseCompositor use_compositor = V3D_SHADING_USE_COMPOSITOR_DISABLED;
 
-  char _pad = {};
+  /** USDNODES: with an own #render_engine the viewport is always drawn as Rendered by it; this is
+   * the shading its buttons show and choose (the engine decides what each one looks like). Zero:
+   * Rendered. */
+  eDrawType render_engine_shading = eDrawType(0);
 
   char studio_light[/*FILE_MAXFILE*/ 256] = "";
   char lookdev_light[/*FILE_MAXFILE*/ 256] = "";
@@ -640,8 +643,8 @@ struct View3DShading {
   /* Render pass displayed in the viewport. Is an `eScenePassType` where one bit is set */
   int render_pass = SCE_PASS_COMBINED;
   char aov_name[64] = "";
-  /** USDNODES: the render engine of this viewport's Rendered shading (#RenderEngineType.idname); empty: the
-   * scene's. */
+  /** USDNODES: the render engine drawing this viewport (#RenderEngineType.idname) in every shading,
+   * see #render_engine_shading; empty: Blender's own drawing and the scene's engine. */
   char render_engine[32] = "";
 
   struct IDProperty *prop = nullptr;

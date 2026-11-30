@@ -50,6 +50,8 @@ class RenderTaskDelegate {
   pxr::HdxRenderTaskParams &task_params_ = task_params_ds_->params;
   pxr::TfHashMap<pxr::SdfPath, pxr::HdRenderBufferDescriptor, pxr::SdfPath::Hash>
       buffer_descriptors_;
+  /* USDNODES: how geometry is drawn (#set_repr). */
+  pxr::TfToken repr_ = pxr::HdReprTokens->smoothHull;
 
  public:
   RenderTaskDelegate(pxr::HdRenderIndex *render_index,
@@ -59,6 +61,8 @@ class RenderTaskDelegate {
 
   pxr::HdTaskSharedPtr task();
   void set_camera(pxr::SdfPath const &camera_id);
+  /* USDNODES: a Hydra repr for the task's geometry (a viewport's look, plan 29 > H). */
+  void set_repr(pxr::TfToken const &repr);
   bool is_converged();
   virtual void set_viewport(pxr::GfVec4d const &viewport);
   virtual void add_aov(pxr::TfToken const &aov_key);

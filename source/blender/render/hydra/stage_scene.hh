@@ -11,6 +11,7 @@
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneIndex.h>
+#include <pxr/imaging/hdsi/primTypePruningSceneIndex.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usdImaging/usdImaging/rootOverridesSceneIndex.h>
 #include <pxr/usdImaging/usdImaging/selectionSceneIndex.h>
@@ -26,6 +27,8 @@ class StageScene {
   pxr::UsdImagingStageSceneIndexRefPtr stage_scene_index_;
   pxr::UsdImagingRootOverridesSceneIndexRefPtr root_overrides_;
   pxr::UsdImagingSelectionSceneIndexRefPtr selection_scene_index_;
+  /* The stage's lights left out of this engine's render index (a viewport's look, plan 29 > H). */
+  pxr::HdsiPrimTypePruningSceneIndexRefPtr light_pruning_;
   pxr::HdSceneIndexBaseRefPtr final_scene_index_;
   bool time_is_set_ = false;
 
@@ -53,6 +56,9 @@ class StageScene {
   /** A time code set by the add-on; until then the scene's frame is used (#set_scene_time). */
   void set_time(double time_code);
   void set_scene_time(double time_code);
+
+  /** Whether this engine renders the stage's lights (all are, until set). */
+  void set_lights(bool enabled);
 
   /** The prims the renderer highlights (their paths in the stage); none clears it. */
   void set_selection(const pxr::SdfPathVector &paths);

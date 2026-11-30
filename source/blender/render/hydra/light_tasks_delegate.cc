@@ -3,6 +3,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "light_tasks_delegate.hh"
+
+#include <pxr/imaging/glf/simpleLight.h>
+#include <pxr/imaging/hd/light.h>
+#include <pxr/imaging/hd/lightSchema.h>
+#include <pxr/imaging/hd/retainedDataSource.h>
+#include <pxr/imaging/hd/tokens.h>
+#include <pxr/imaging/hd/xformSchema.h>
 #include "engine.hh"
 
 #include <pxr/imaging/hd/legacyTaskFactory.h>
@@ -19,7 +26,8 @@ LightTasksDelegate::LightTasksDelegate(pxr::HdRenderIndex *render_index,
     : render_index_(render_index),
       task_scene_index_(std::move(task_scene_index)),
       simple_task_id_(base_id.AppendElementString("simpleTask")),
-      skydome_task_id_(base_id.AppendElementString("skydomeTask"))
+      skydome_task_id_(base_id.AppendElementString("skydomeTask")),
+      headlight_id_(base_id.AppendElementString("headlight"))
 {
   publish_simple_task();
   publish_skydome_task();
@@ -91,6 +99,45 @@ void LightTasksDelegate::set_camera(pxr::SdfPath const &camera_id)
   task_scene_index_->DirtyPrims(
       {{simple_task_id_, pxr::HdLegacyTaskSchema::GetParametersLocator()},
        {skydome_task_id_, pxr::HdLegacyTaskSchema::GetParametersLocator()}});
+}
+
+void LightTasksDelegate::set_headlight(const bool enabled)
+{
+  /* USDNODES: a simple light in camera space, the light Storm's simple light task gives every
+   * surface (as usdview's and UsdImagingGL's default lighting). */
+  if (enabled == headlight_) {
+    return;
+  }
+  headlight_ = enabled;
+  if (!enabled) {
+    task_scene_index_->RemovePrims({headlight_id_});
+    return;
+  }
+  pxr::GlfSimpleLight light;
+  light.SetIsCameraSpaceLight(true);
+  light.SetPosition(pxr::GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
+  light.SetDiffuse(pxr::GfVec4f(0.9f, 0.9f, 0.9f, 1.0f));
+  light.SetAmbient(pxr::GfVec4f(0.15f, 0.15f, 0.15f, 1.0f));
+  light.SetSpecular(pxr::GfVec4f(0.1f, 0.1f, 0.1f, 1.0f));
+  light.SetHasShadow(false);
+  pxr::HdxShadowParams shadow_params;
+  shadow_params.enabled = false;
+  pxr::HdContainerDataSourceHandle light_ds = pxr::HdRetainedContainerDataSource::New(
+      pxr::HdLightTokens->params,
+      pxr::HdRetainedTypedSampledDataSource<pxr::GlfSimpleLight>::New(light),
+      pxr::HdLightTokens->shadowParams,
+      pxr::HdRetainedTypedSampledDataSource<pxr::HdxShadowParams>::New(shadow_params));
+  task_scene_index_->AddPrims(
+      {{headlight_id_,
+        pxr::HdPrimTypeTokens->simpleLight,
+        pxr::HdRetainedContainerDataSource::New(
+            pxr::HdLightSchema::GetSchemaToken(),
+            light_ds,
+            pxr::HdXformSchema::GetSchemaToken(),
+            pxr::HdXformSchema::Builder()
+                .SetMatrix(pxr::HdRetainedTypedSampledDataSource<pxr::GfMatrix4d>::New(
+                    pxr::GfMatrix4d(1.0)))
+                .Build())}});
 }
 
 void LightTasksDelegate::set_viewport(pxr::GfVec4d const &viewport)
