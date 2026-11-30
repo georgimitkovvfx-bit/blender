@@ -212,6 +212,7 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
   }
 
   isect->object = intersection.instance_id;
+  isect->instance = -1; /* no nested instancing (USD Nodes ADR 0082) */
   isect->t = intersection.distance;
   if (intersection.type == metal::raytracing::intersection_type::triangle) {
     isect->prim = intersection.primitive_id + intersection.user_instance_id;
@@ -305,7 +306,8 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
                                                 ccl_private LocalIntersection *local_isect,
                                                 const int local_object,
                                                 ccl_private uint *lcg_state,
-                                                const int max_hits)
+                                                const int max_hits,
+                                                const int local_instance = -1)
 {
   uint primitive_id_offset = kernel_data_fetch(object_prim_offset, local_object);
 
@@ -538,6 +540,7 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
     isect->u = intersection.triangle_barycentric_coord.x;
     isect->v = intersection.triangle_barycentric_coord.y;
     isect->object = intersection.instance_id;
+    isect->instance = -1; /* no nested instancing (USD Nodes ADR 0082) */
     isect->t = intersection.distance;
     return true;
   }

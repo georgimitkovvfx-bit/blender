@@ -13,7 +13,21 @@
 #  include <embree4/rtcore.h>
 #  include <embree4/rtcore_scene.h>
 #  define __EMBREE__
+/* Our Embree has its own API namespace (USD Nodes ADR 0082 › E0); nothing without one. */
+RTC_NAMESPACE_USE
+/* Nested instancing (USD Nodes ADR 0082 › E2): objects placed by instance arrays, traced by an Embree with more than
+ * one instance level, on the CPU. The data and state fields exist on every device (the host lays out the GPU's
+ * state); only this switches their use on. */
+#  if !defined(__KERNEL_GPU__) && RTC_MAX_INSTANCE_LEVEL_COUNT > 1
+#    define __INSTANCE_NESTING__
+#  endif
 #endif
+/* And on CUDA, with Cycles' own BVH (ADR 0082 › E3), and OptiX, with an IAS per level (E5). */
+#if defined(__KERNEL_CUDA__) || defined(__KERNEL_OPTIX__)
+#  define __INSTANCE_NESTING__
+#endif
+/* Instance array levels a nested object may have in Cycles' own BVH (Embree's: RTC_MAX_INSTANCE_LEVEL_COUNT). */
+#define BVH_MAX_INSTANCE_LEVELS 4
 
 #ifdef __APPLE__
 #  include <TargetConditionals.h>
@@ -591,6 +605,16 @@ enum MotionPosition {
 
 /* Direct Light Sampling */
 
+/* Preview shading (our fork, ADR 0081 in USD Nodes): a camera ray's first hit is shaded with a
+ * headlight and a colour, and the path ends there. */
+enum PreviewShading {
+  PREVIEW_SHADING_NONE = 0,
+  PREVIEW_SHADING_COLOR = 1,
+  PREVIEW_SHADING_OBJECT = 2,
+
+  PREVIEW_SHADING_NUM,
+};
+
 enum DirectLightSamplingType {
   DIRECT_LIGHT_SAMPLING_MIS = 0,
   DIRECT_LIGHT_SAMPLING_FORWARD = 1,
@@ -616,6 +640,8 @@ struct differential {
 struct RaySelfPrimitives {
   int prim;         /* Primitive the ray is starting from */
   int object;       /* Instance prim is a part of */
+  int instance;     /* Its placement, when the object is nested (SD_OBJECT_NESTED); unused otherwise */
+  int light_instance; /* The light's placement, when it is a nested emissive object; unused otherwise */
   int light_prim;   /* Light primitive */
   int light_object; /* Light object */
 };
@@ -642,6 +668,8 @@ struct Intersection {
   int prim;
   int object;
   int type;
+  /* The placement of a nested object (SD_OBJECT_NESTED): its flattened instance index. Unused otherwise. */
+  int instance;
 };
 
 /* On certain GPUs (Apple Silicon), splitting every integrator state field into its own separate
@@ -787,6 +815,9 @@ enum AttributeElement {
   ATTR_ELEMENT_IS_MOTION = (1 << 8),
   ATTR_ELEMENT_IS_NORMAL = (1 << 9),
   ATTR_ELEMENT_IS_BYTE = (1 << 10),
+  /* A nested object's per-placement attribute (USD Nodes ADR 0082): the offset is its entry in instance_attributes,
+   * the value its element's at its level, or the placement's flattened index (instanceId). */
+  ATTR_ELEMENT_INSTANCE = (1 << 11),
 
   /* Only these combinations are supported by the kernel and can be
    * created on geometry. */
@@ -1054,6 +1085,9 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
   /* Geometry has per-corner normals instead of per-vertex. */
   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
+  /* Placed by instance arrays (nested instancing): its transform, colour and random number come from the hit's
+   * placement (ShaderData::instance), composed in shader setup. */
+  SD_OBJECT_NESTED = (1u << 13),
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1062,7 +1096,7 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_NEGATIVE_SCALE | SD_OBJECT_HAS_VOLUME |
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
-                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS)
+                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS | SD_OBJECT_NESTED)
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1100,6 +1134,8 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   float v;
   /* object id if there is one, ~0 otherwise */
   int object;
+  /* placement of a nested object (Intersection::instance) */
+  int instance;
 
   /* motion blur sample time */
   float time;
@@ -1203,6 +1239,8 @@ struct ShaderVolumePhases {
 struct VolumeStack {
   int object;
   int shader;
+  /* Its placement, when the object is nested (SD_OBJECT_NESTED, USD Nodes ADR 0082); -1 otherwise. */
+  int instance;
 };
 #endif
 
@@ -1475,6 +1513,47 @@ static_assert_align(KernelData, 16);
 
 /* Kernel data structures. */
 
+/* The instance arrays placing a nested object (USD Nodes ADR 0082 › E2), outermost first. A placement's flattened
+ * index is the sum of each level's element times its stride (the product of the inner levels' counts). */
+struct KernelObjectInstance {
+  int levels_offset; /* into instance_levels, -1 for an object that is not nested */
+  int num_levels;
+  uint name_hash;    /* hash of the geometry's name: random number of a placement */
+  /* Its placements' light tree emitters (an emissive object): from here in instance_light_to_tree, by flattened
+   * index; -1 for others. */
+  int light_offset;
+  /* Its placements' random ids an application gave (InstanceArray::placement_random_ids, USD Nodes plan 32 › B2):
+   * from here in instance_placement_random_ids, by flattened index; -1 without. */
+  int placement_random_offset;
+  int pad[3];
+};
+static_assert_align(KernelObjectInstance, 16);
+
+struct KernelInstanceLevel {
+  uint count;
+  uint stride;
+  uint transform_offset; /* into instance_transforms (the centre step) */
+  int color_offset;      /* into instance_colors (3 floats per element), -1 without */
+  /* Elements that move over the shutter: num_steps decomposed transforms each, from motion_offset into
+   * instance_motion; num_steps 1 when they do not. */
+  int motion_offset;
+  int num_steps;
+  /* Per-copy values an application gave (USD Nodes plan 32 › A), -1 without: into instance_random_ids (a random id an
+   * element) and instance_dupli (generated xyz, uv xy: 5 floats an element). */
+  int random_offset;
+  int dupli_offset;
+};
+static_assert_align(KernelInstanceLevel, 16);
+
+/* A per-placement attribute of a nested object (ATTR_ELEMENT_INSTANCE). */
+struct KernelInstanceAttribute {
+  int level;        /* its instance array level, outer first; -1: the flattened index (instanceId) */
+  int width;        /* floats per element, 1 to 4 */
+  int value_offset; /* into instance_attribute_values */
+  int pad;
+};
+static_assert_align(KernelInstanceAttribute, 16);
+
 struct KernelObject {
   Transform tfm;
   Transform itfm;
@@ -1728,6 +1807,10 @@ struct KernelLightTreeEmitter {
 
   /* Bit trail from root node to leaf node containing emitter. */
   int bit_trail;
+
+  /* A mesh emitter of a nested object's placement (its flattened index), -1 otherwise. */
+  int instance;
+  int pad[3];
 };
 static_assert_align(KernelLightTreeEmitter, 16);
 

@@ -19,10 +19,12 @@
 #ifdef WITH_EMBREE
 
 #  include <embree4/rtcore_geometry.h>
+RTC_NAMESPACE_USE
 
 #  include "bvh/embree.h"
 
 #  include "scene/hair.h"
+#  include "scene/instance.h"
 #  include "scene/mesh.h"
 #  include "scene/object.h"
 #  include "scene/pointcloud.h"
@@ -160,7 +162,10 @@ void BVHEmbree::build(Progress &progress,
         ++i;
         continue;
       }
-      if (!ob->get_geometry()->is_instanced()) {
+      if (ob->instance_root) {
+        add_instance_arrays(ob, i);
+      }
+      else if (!ob->get_geometry()->is_instanced()) {
         add_object(ob, i);
       }
       else {
@@ -314,6 +319,117 @@ void BVHEmbree::add_instance(Object *ob, const int i)
   rtcCommitGeometry(geom_id);
   rtcAttachGeometryByID(scene, geom_id, i * 2);
   rtcReleaseGeometry(geom_id);
+}
+
+/* A nested object (USD Nodes ADR 0082 › E2): its chain of instance arrays as Embree instance arrays, innermost first:
+ * the innermost places the object's geometry (each element's transform times the object's own), each outer one a
+ * scene holding the level inside it, the outermost goes into the top scene as the object (geometry id i * 2, so a hit's
+ * instID[0] is the object and instPrimID[level] each level's element, as the kernel reads them). */
+void BVHEmbree::add_instance_arrays(Object *ob, const int i)
+{
+  BVHEmbree *instance_bvh = static_cast<BVHEmbree *>(ob->get_geometry()->bvh.get());
+  assert(instance_bvh != nullptr);
+
+  vector<const InstanceArray *> chain;
+  for (const InstanceArray *array = ob->instance_root; array;
+       array = array->object ? nullptr : array->group->arrays[0])
+  {
+    chain.push_back(array);
+  }
+
+  RTCScene child = instance_bvh->scene;
+  for (int level = int(chain.size()) - 1; level >= 0; level--) {
+    const vector<vector<Transform>> &steps = chain[level]->steps;
+    const size_t count = chain[level]->size();
+    const bool innermost = level == int(chain.size()) - 1;
+    /* The innermost level carries the object's own motion too, step by step. */
+    const array<Transform> &own_motion = ob->get_motion();
+    const bool own_moves = innermost && ob->use_motion() && !own_motion.empty();
+    const size_t num_steps = min(max(steps.size(), own_moves ? size_t(own_motion.size()) : size_t(1)),
+                                 size_t(RTC_MAX_TIME_STEP_COUNT));
+    const auto element_transform = [&](const size_t step, const size_t e) {
+      Transform tfm = steps[min(step, steps.size() - 1)][e];
+      if (innermost) {
+        tfm = tfm * (own_moves ? own_motion[min(step, size_t(own_motion.size()) - 1)] : ob->get_tfm());
+      }
+      return tfm;
+    };
+
+    RTCGeometry geom_id = rtcNewGeometry(rtc_device, RTC_GEOMETRY_TYPE_INSTANCE_ARRAY);
+    rtcSetGeometryInstancedScene(geom_id, child); /* one scene for all elements: no index buffer */
+    rtcSetGeometryTimeStepCount(geom_id, num_steps);
+    if (num_steps == 1) {
+      Transform *buffer = static_cast<Transform *>(rtcSetNewGeometryBuffer(
+          geom_id, RTC_BUFFER_TYPE_TRANSFORM, 0, RTC_FORMAT_FLOAT3X4_ROW_MAJOR, sizeof(Transform), count));
+      for (size_t e = 0; e < count; e++) {
+        buffer[e] = element_transform(steps.size() / 2, e);
+      }
+    }
+    else {
+      /* Moving elements: quaternion decompositions per time step, as add_instance gives a moving object; each
+       * element's steps decomposed together. */
+      vector<RTCQuaternionDecomposition *> buffers(num_steps);
+      for (size_t step = 0; step < num_steps; step++) {
+        buffers[step] = static_cast<RTCQuaternionDecomposition *>(
+            rtcSetNewGeometryBuffer(geom_id,
+                                    RTC_BUFFER_TYPE_TRANSFORM,
+                                    step,
+                                    RTC_FORMAT_QUATERNION_DECOMPOSITION,
+                                    sizeof(RTCQuaternionDecomposition),
+                                    count));
+      }
+      vector<Transform> element_steps(num_steps);
+      vector<DecomposedTransform> decomp(num_steps);
+      for (size_t e = 0; e < count; e++) {
+        for (size_t step = 0; step < num_steps; step++) {
+          element_steps[step] = element_transform(step, e);
+        }
+        transform_motion_decompose(decomp.data(), element_steps.data(), num_steps);
+        for (size_t step = 0; step < num_steps; step++) {
+          RTCQuaternionDecomposition &rtc_decomp = buffers[step][e];
+          rtcInitQuaternionDecomposition(&rtc_decomp);
+          rtcQuaternionDecompositionSetQuaternion(
+              &rtc_decomp, decomp[step].x.w, decomp[step].x.x, decomp[step].x.y, decomp[step].x.z);
+          rtcQuaternionDecompositionSetScale(
+              &rtc_decomp, decomp[step].y.w, decomp[step].z.w, decomp[step].w.w);
+          rtcQuaternionDecompositionSetTranslation(
+              &rtc_decomp, decomp[step].y.x, decomp[step].y.y, decomp[step].y.z);
+          rtcQuaternionDecompositionSetSkew(
+              &rtc_decomp, decomp[step].z.x, decomp[step].z.y, decomp[step].w.x);
+        }
+      }
+    }
+    rtcSetGeometryUserData(geom_id,
+#  if RTC_VERSION >= 40400
+                           (void *)rtcGetSceneTraversable(instance_bvh->scene)
+#  else
+                           (void *)instance_bvh->scene
+#  endif
+    );
+    rtcSetGeometryMask(geom_id, ob->visibility_for_tracing());
+    rtcSetGeometryEnableFilterFunctionFromArguments(geom_id, true);
+    rtcCommitGeometry(geom_id);
+
+    if (level == 0) {
+      rtcAttachGeometryByID(scene, geom_id, i * 2);
+      rtcReleaseGeometry(geom_id);
+      break;
+    }
+    /* A scene of this level for the level outside it; the instance array holding it keeps a reference. */
+    RTCScene level_scene = rtcNewScene(rtc_device);
+    rtcSetSceneFlags(level_scene, rtcGetSceneFlags(scene));
+    rtcSetSceneBuildQuality(level_scene, build_quality);
+    rtcAttachGeometryByID(level_scene, geom_id, 0);
+    rtcReleaseGeometry(geom_id);
+    rtcCommitScene(level_scene);
+    if (child != instance_bvh->scene) {
+      rtcReleaseScene(child);
+    }
+    child = level_scene;
+  }
+  if (child != instance_bvh->scene) {
+    rtcReleaseScene(child);
+  }
 }
 
 void BVHEmbree::add_triangles(const Object *ob, const Mesh *mesh, const int i)

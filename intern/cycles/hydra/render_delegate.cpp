@@ -596,11 +596,12 @@ HdCyclesResyncSceneIndexPtr FindResyncSceneIndex(const HdSceneIndexBaseRefPtr &s
 
 HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
                                    Session *session_,
-                                   const bool keep_nodes)
+                                   const bool keep_nodes,
+                                   const bool embedded)
     : HdRenderDelegate()
 {
   if (session_) {
-    _renderParam = std::make_unique<HdCyclesSession>(session_, keep_nodes);
+    _renderParam = std::make_unique<HdCyclesSession>(session_, keep_nodes, embedded);
   }
   else {
     const SessionParams params = GetSessionParams(settingsMap);
@@ -608,7 +609,9 @@ HdCyclesDelegate::HdCyclesDelegate(const HdRenderSettingsMap &settingsMap,
   }
 
   _settingsMap = settingsMap;
-  ApplyKarmaDefaults();
+  if (!embedded) { /* the host's integrator and default volume */
+    ApplyKarmaDefaults();
+  }
   for (const auto &setting : settingsMap) {
     // Skip over the settings known to be used for initialization only
     if (IsSessionSetting(setting.first)) {
@@ -678,7 +681,9 @@ void HdCyclesDelegate::SetDrivers(const HdDriverVector &drivers)
 
 bool HdCyclesDelegate::IsDisplaySupported() const
 {
-#if defined(_WIN32) && defined(WITH_HYDRA_DISPLAY_DRIVER)
+  /* Houdini shows a delegate's render buffers (as Karma's); the OpenGL texture of the display driver never reached
+   * its viewport on Windows (Houdini 22, OpenGL and Vulkan viewports alike: samples counted, nothing drawn). */
+#if defined(_WIN32) && defined(WITH_HYDRA_DISPLAY_DRIVER) && !defined(WITH_HOUDINI_IMAGES)
   return _hgi && _hgi->GetAPIName() == HgiTokens->OpenGL;
 #else
   return false;
@@ -1313,6 +1318,11 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
   }
   else if (key == HdCyclesRenderSettingsTokens->windowDepth) {
     _renderParam->SetDepthToWindow(VtValue::Cast<bool>(value).GetWithDefault(false));
+  }
+  else if (key == HdCyclesRenderSettingsTokens->instanceArrays) {
+    if (_renderParam->SetUseInstanceArrays(VtValue::Cast<bool>(value).GetWithDefault(true))) {
+      _renderParam->RequestResync(false, true);
+    }
   }
   else if (key == HdCyclesRenderSettingsTokens->sunIntensityScale) {
     if (_renderParam->SetSunIntensityScale(VtValue::Cast<float>(value).GetWithDefault(1.0f))) {
