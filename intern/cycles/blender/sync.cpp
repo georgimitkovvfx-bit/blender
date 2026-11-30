@@ -348,7 +348,7 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
 
   sync_objects_and_motion(b_render, b_depsgraph, b_screen, b_v3d, b_rv3d, width, height);
 #ifdef WITH_CYCLES_USD_STAGE
-  sync_usd_stage(*b_scene, frame);
+  sync_usd_stage(*b_scene, frame, b_v3d == nullptr);
 #endif
 
   geometry_synced.clear();

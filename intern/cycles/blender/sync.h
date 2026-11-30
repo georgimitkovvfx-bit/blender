@@ -318,7 +318,7 @@ class BlenderSync {
                             const BObjectInfo &b_ob_info,
                             bool use_holdout,
                             PathRayVisibility visibility);
-  void sync_usd_stage(const blender::Scene &b_scene, float frame);
+  void sync_usd_stage(const blender::Scene &b_scene, float frame, bool final_render);
   void free_usd_stage();
   bool preview;
   bool use_adaptive_subdivision = false;
