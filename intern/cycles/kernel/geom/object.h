@@ -17,6 +17,8 @@
 #include "kernel/globals.h"
 #include "kernel/types.h"
 
+#include "util/hash.h"
+
 CCL_NAMESPACE_BEGIN
 
 /* Object attributes, for now a fixed size and contents */
@@ -96,13 +98,128 @@ ccl_device_inline Transform object_fetch_transform_motion_test(KernelGlobals kg,
   return tfm;
 }
 
+/* Nested instancing (USD Nodes ADR 0082 › E2): a placement of an object placed by instance arrays. */
+
+#ifdef __INSTANCE_NESTING__
+/* The element of a level a placement is in. */
+ccl_device_inline uint object_instance_element(const KernelInstanceLevel level, const uint instance)
+{
+  return (instance / level.stride) % level.count;
+}
+
+/* A level's element transform at a time: interpolated between its motion steps when it moves. */
+ccl_device_inline Transform object_instance_level_transform(KernelGlobals kg,
+                                                            const KernelInstanceLevel level,
+                                                            const uint element,
+                                                            const float time)
+{
+#  ifdef __OBJECT_MOTION__
+  if (level.num_steps > 1) {
+    const ccl_global DecomposedTransform *motion = &kernel_data_fetch(
+        instance_motion, level.motion_offset + element * level.num_steps);
+    Transform tfm;
+    transform_motion_array_interpolate(&tfm, motion, level.num_steps, time);
+    return tfm;
+  }
+#  else
+  (void)time;
+#  endif
+  return kernel_data_fetch(instance_transforms, level.transform_offset + element);
+}
+
+/* Object to world at a time: each level's element transform, outer first, then the object's own (its
+ * prototype's). */
+ccl_device_inline Transform object_instance_transform(KernelGlobals kg,
+                                                      const int object,
+                                                      const uint instance,
+                                                      const float time)
+{
+  const KernelObjectInstance placed = kernel_data_fetch(object_instance, object);
+#  ifdef __OBJECT_MOTION__
+  Transform tfm = (kernel_data_fetch(object_flag, object) & SD_OBJECT_MOTION) ?
+                      object_fetch_transform_motion(kg, object, time) :
+                      kernel_data_fetch(objects, object).tfm;
+#  else
+  Transform tfm = kernel_data_fetch(objects, object).tfm;
+#  endif
+  for (int l = placed.num_levels - 1; l >= 0; l--) {
+    const KernelInstanceLevel level = kernel_data_fetch(instance_levels, placed.levels_offset + l);
+    tfm = object_instance_level_transform(kg, level, object_instance_element(level, instance), time) *
+          tfm;
+  }
+  return tfm;
+}
+
+/* The innermost level's colour, else the object's. */
+ccl_device_inline float3 object_instance_color(KernelGlobals kg, const int object, const uint instance)
+{
+  const KernelObjectInstance placed = kernel_data_fetch(object_instance, object);
+  for (int l = placed.num_levels - 1; l >= 0; l--) {
+    const KernelInstanceLevel level = kernel_data_fetch(instance_levels, placed.levels_offset + l);
+    if (level.color_offset >= 0) {
+      const int i = level.color_offset + 3 * int(object_instance_element(level, instance));
+      return make_float3(kernel_data_fetch(instance_colors, i),
+                         kernel_data_fetch(instance_colors, i + 1),
+                         kernel_data_fetch(instance_colors, i + 2));
+    }
+  }
+  const ccl_global KernelObject *kobject = &kernel_data_fetch(objects, object);
+  return make_float3(kobject->color[0], kobject->color[1], kobject->color[2]);
+}
+
+/* The innermost level's random id an application gave, else as the object a placement used to be
+ * (InstanceExpansion): hash(geometry name, flattened index). */
+ccl_device_inline float object_instance_random_number(KernelGlobals kg,
+                                                      const int object,
+                                                      const uint instance)
+{
+  const KernelObjectInstance placed = kernel_data_fetch(object_instance, object);
+  if (placed.placement_random_offset >= 0) {
+    const uint id = kernel_data_fetch(instance_placement_random_ids, placed.placement_random_offset + int(instance));
+    return (float)id * (1.0f / (float)0xFFFFFFFF);
+  }
+  for (int l = placed.num_levels - 1; l >= 0; l--) {
+    const KernelInstanceLevel level = kernel_data_fetch(instance_levels, placed.levels_offset + l);
+    if (level.random_offset >= 0) {
+      const uint id = kernel_data_fetch(instance_random_ids,
+                                        level.random_offset + int(object_instance_element(level, instance)));
+      return (float)id * (1.0f / (float)0xFFFFFFFF);
+    }
+  }
+  const uint hash = hash_uint2(placed.name_hash, instance);
+  return (float)hash * (1.0f / (float)0xFFFFFFFF);
+}
+
+/* The innermost level's dupli coordinates (generated xyz, uv xy) an application gave; false without. */
+ccl_device_inline bool object_instance_dupli(KernelGlobals kg,
+                                             const int object,
+                                             const uint instance,
+                                             ccl_private float3 *generated,
+                                             ccl_private float3 *uv)
+{
+  const KernelObjectInstance placed = kernel_data_fetch(object_instance, object);
+  for (int l = placed.num_levels - 1; l >= 0; l--) {
+    const KernelInstanceLevel level = kernel_data_fetch(instance_levels, placed.levels_offset + l);
+    if (level.dupli_offset >= 0) {
+      const int i = level.dupli_offset + 5 * int(object_instance_element(level, instance));
+      *generated = make_float3(kernel_data_fetch(instance_dupli, i),
+                               kernel_data_fetch(instance_dupli, i + 1),
+                               kernel_data_fetch(instance_dupli, i + 2));
+      *uv = make_float3(kernel_data_fetch(instance_dupli, i + 3), kernel_data_fetch(instance_dupli, i + 4), 0.0f);
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
 /* Get transform matrix for shading point. */
 
 ccl_device_inline Transform object_get_transform(KernelGlobals kg,
                                                  const ccl_private ShaderData *sd)
 {
 #ifdef __OBJECT_MOTION__
-  return (sd->object_flag & SD_OBJECT_MOTION) ?
+  return (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) ?
              sd->ob_tfm_motion :
              object_fetch_transform(kg, sd->object, OBJECT_TRANSFORM);
 #else
@@ -114,7 +231,7 @@ ccl_device_inline Transform object_get_inverse_transform(KernelGlobals kg,
                                                          const ccl_private ShaderData *sd)
 {
 #ifdef __OBJECT_MOTION__
-  return (sd->object_flag & SD_OBJECT_MOTION) ?
+  return (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) ?
              sd->ob_itfm_motion :
              object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
 #else
@@ -136,7 +253,7 @@ ccl_device_inline void object_position_transform(KernelGlobals kg,
                                                  ccl_private T *P)
 {
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     *P = transform_point_auto(&sd->ob_tfm_motion, *P);
     return;
   }
@@ -154,7 +271,7 @@ ccl_device_inline void object_inverse_position_transform(KernelGlobals kg,
                                                          ccl_private T *P)
 {
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     *P = transform_point_auto(&sd->ob_itfm_motion, *P);
     return;
   }
@@ -182,7 +299,7 @@ ccl_device_inline void object_inverse_normal_transform(KernelGlobals kg,
                                                        ccl_private float3 *N)
 {
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     if (sd->object != OBJECT_NONE) {
       *N = safe_normalize(transform_direction_transposed_auto(&sd->ob_tfm_motion, *N));
     }
@@ -203,7 +320,7 @@ ccl_device_inline void object_normal_transform(KernelGlobals kg,
                                                ccl_private T *N)
 {
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     *N = normalize(transform_direction_transposed_auto(&sd->ob_itfm_motion, *N));
     return;
   }
@@ -227,7 +344,7 @@ ccl_device_inline void object_dir_transform(KernelGlobals kg,
                                             ccl_private float3 *D)
 {
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     *D = transform_direction_auto(&sd->ob_tfm_motion, *D);
     return;
   }
@@ -244,7 +361,7 @@ ccl_device_inline void object_inverse_dir_transform(KernelGlobals kg,
                                                     ccl_private float3 *D)
 {
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     *D = transform_direction_auto(&sd->ob_itfm_motion, *D);
     return;
   }
@@ -263,7 +380,7 @@ ccl_device_inline float3 object_location(KernelGlobals kg, const ccl_private Sha
   }
 
 #ifdef __OBJECT_MOTION__
-  if (sd->object_flag & SD_OBJECT_MOTION) {
+  if (sd->object_flag & (SD_OBJECT_MOTION | SD_OBJECT_NESTED)) {
     return make_float3(sd->ob_tfm_motion.x.w, sd->ob_tfm_motion.y.w, sd->ob_tfm_motion.z.w);
   }
 #endif
@@ -328,6 +445,27 @@ ccl_device_inline float object_random_number(KernelGlobals kg, const int object)
   return kernel_data_fetch(objects, object).random_number;
 }
 
+/* The same for a shading point: a nested object's placement has its own (USD Nodes ADR 0082 › E2). */
+ccl_device_inline float3 object_color(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+#ifdef __INSTANCE_NESTING__
+  if (sd->object_flag & SD_OBJECT_NESTED) {
+    return object_instance_color(kg, sd->object, sd->instance);
+  }
+#endif
+  return object_color(kg, sd->object);
+}
+
+ccl_device_inline float object_random_number(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+#ifdef __INSTANCE_NESTING__
+  if (sd->object_flag & SD_OBJECT_NESTED) {
+    return object_instance_random_number(kg, sd->object, sd->instance);
+  }
+#endif
+  return object_random_number(kg, sd->object);
+}
+
 /* Particle ID from which this object was generated */
 
 ccl_device_inline int object_particle_id(KernelGlobals kg, const int object)
@@ -364,6 +502,29 @@ ccl_device_inline float3 object_dupli_uv(KernelGlobals kg, const int object)
   return make_float3(kobject->dupli_uv[0], kobject->dupli_uv[1], 0.0f);
 }
 
+/* The same for a shading point: a nested object's placement has its own when the application gave them. */
+ccl_device_inline float3 object_dupli_generated(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+#ifdef __INSTANCE_NESTING__
+  float3 generated, uv;
+  if ((sd->object_flag & SD_OBJECT_NESTED) && object_instance_dupli(kg, sd->object, sd->instance, &generated, &uv)) {
+    return generated;
+  }
+#endif
+  return object_dupli_generated(kg, sd->object);
+}
+
+ccl_device_inline float3 object_dupli_uv(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+#ifdef __INSTANCE_NESTING__
+  float3 generated, uv;
+  if ((sd->object_flag & SD_OBJECT_NESTED) && object_instance_dupli(kg, sd->object, sd->instance, &generated, &uv)) {
+    return uv;
+  }
+#endif
+  return object_dupli_uv(kg, sd->object);
+}
+
 /* Volume density */
 
 ccl_device_inline float object_volume_density(KernelGlobals kg, const int object)
@@ -377,6 +538,42 @@ ccl_device_inline float object_volume_density(KernelGlobals kg, const int object
   }
 
   return 1.0f;
+}
+
+/* An object-space volume's density adjusts to its scale (the host's object_volume_density): a nested object's is
+ * negative, each placement's from its transform (USD Nodes ADR 0082). */
+ccl_device_inline float object_volume_density_of_transform(const Transform &tfm)
+{
+  const float3 unit = normalize(one_float3());
+  return 1.0f / len(transform_direction(&tfm, unit));
+}
+
+ccl_device_inline float object_volume_density(KernelGlobals kg,
+                                              const int object,
+                                              const int instance)
+{
+  const float density = object_volume_density(kg, object);
+#ifdef __INSTANCE_NESTING__
+  if (density < 0.0f) {
+    return object_volume_density_of_transform(
+        object_instance_transform(kg, object, uint(max(instance, 0)), 0.5f));
+  }
+#else
+  (void)instance;
+#endif
+  return density;
+}
+
+/* The same in shading: the placement's transform is the cached one (SD_OBJECT_NESTED). */
+ccl_device_inline float object_volume_density(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  const float density = object_volume_density(kg, sd->object);
+#ifdef __INSTANCE_NESTING__
+  if (density < 0.0f) {
+    return object_volume_density_of_transform(sd->ob_tfm_motion);
+  }
+#endif
+  return density;
 }
 
 /* Pass ID for shader */
@@ -499,6 +696,25 @@ ccl_device_inline void bvh_instance_motion_push(KernelGlobals kg,
   *idir = bvh_inverse_direction(*dir);
 }
 
+#endif
+
+#ifdef __INSTANCE_NESTING__
+/* Transform ray into a nested object's placement (ADR 0082): its levels composed at the ray's time. For local
+ * queries (subsurface, bevel, AO), which go straight to the object's geometry. */
+ccl_device_inline void bvh_instance_push_nested(KernelGlobals kg,
+                                                const int object,
+                                                const int instance,
+                                                const ccl_private Ray *ray,
+                                                ccl_private float3 *P,
+                                                ccl_private float3 *dir,
+                                                ccl_private float3 *idir)
+{
+  const Transform tfm = transform_inverse(
+      object_instance_transform(kg, object, uint(instance), ray->time));
+  *P = transform_point(&tfm, ray->P);
+  *dir = bvh_clamp_direction(transform_direction(&tfm, ray->D));
+  *idir = bvh_inverse_direction(*dir);
+}
 #endif
 
 /* Transform ray to exit static object in BVH. */

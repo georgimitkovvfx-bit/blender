@@ -7,6 +7,7 @@
 #include "hydra/bake.h"
 #include "hydra/material.h"
 #include "hydra/render_buffer.h"
+#include "scene/instance.h"
 #include "scene/object.h"
 #include "scene/shader.h"
 // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
@@ -38,7 +39,7 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
     {HdAovTokens->color, PASS_COMBINED},
     {HdAovTokens->depth, PASS_DEPTH},
     {HdAovTokens->normal, PASS_NORMAL},
-    // Written by every shader from object attributes (HdCyclesMaterial::AddIdAOVs)
+    // Written by the shaders from object attributes while bound (HdCyclesMaterial::AddIdAOVs)
     {HdAovTokens->primId, PASS_AOV_VALUE},
     {HdAovTokens->instanceId, PASS_AOV_VALUE},
     // Source names of Karma's render vars (Karma Render Settings LOP)
@@ -189,6 +190,15 @@ PassType AovToPassType(const HdRenderPassAovBinding &aovBinding)
 
 }  // namespace
 
+TfToken HdCyclesSession::GetIdAov(const TfToken &sourceName)
+{
+  if (sourceName == TfToken("ray:primid")) {
+    return HdAovTokens->primId;
+  }
+  return sourceName == HdAovTokens->primId || sourceName == HdAovTokens->instanceId ? sourceName :
+                                                                                      TfToken();
+}
+
 string HdCyclesSession::GetPrimvar(const string &sourceName, const TfToken &sourceType)
 {
   if (GetPassType(TfToken(sourceName)) != PASS_NONE) {
@@ -240,14 +250,16 @@ bool HdCyclesSession::ExclusiveSync() const
 SceneLock::SceneLock(const HdRenderParam *renderParam, const bool holdRender)
     : scene(static_cast<const HdCyclesSession *>(renderParam)->session->scene.get()),
       session(const_cast<HdCyclesSession *>(static_cast<const HdCyclesSession *>(renderParam))),
-      sceneLock(scene->mutex)
+      /* Embedded: the host's sync holds the scene's mutex while Hydra syncs here on its worker threads; they still
+       * take turns, on the session's own mutex (without one they raced, e.g. in the instancer). */
+      sceneLock(session->embedded ? session->embeddedMutex : scene->mutex)
 {
   /* Hydra deletes or rewrites geometry while the session thread renders (viewports), and the CPU
    * BVH reads the meshes' arrays in place (Embree's shared buffers): stop rendering until the
    * render pass resets the session. Only for geometry: holding cancels the samples in flight, and
    * every frame takes the lock (CommitResources). Hosts with an exclusive sync never render
    * meanwhile. */
-  if (holdRender && !session->ExclusiveSync()) {
+  if (holdRender && !session->embedded && !session->ExclusiveSync()) {
     session->session->hold_render();
   }
   /* The session thread unlocks the scene while it loads kernels (Scene::device_update), then
@@ -265,8 +277,8 @@ SceneLock::~SceneLock()
   }
 }
 
-HdCyclesSession::HdCyclesSession(Session *session_, const bool keep_nodes)
-    : session(session_), keep_nodes(keep_nodes), _ownCyclesSession(false)
+HdCyclesSession::HdCyclesSession(Session *session_, const bool keep_nodes, const bool embedded)
+    : session(session_), keep_nodes(keep_nodes), embedded(embedded), _ownCyclesSession(false)
 {
 }
 
@@ -403,6 +415,9 @@ void HdCyclesSession::UpdateScene()
   Scene *const scene = session->scene.get();
 
   FlushDeletedNodes();
+  if (embedded) {
+    return; /* the world, the background and the light sets are the host's */
+  }
 
   // Update background depending on presence of a background light. The session thread may have
   // cleared the light manager's tags since a light was added or removed.
@@ -926,7 +941,22 @@ void HdCyclesSession::UpdateLightLinking()
     return bits;
   };
 
+  /* The placements of instance arrays take their prototype's sets (InstanceExpansion), which can hold their
+   * instancers' categories too: they are skipped, by the prototype's name. */
+  std::unordered_set<ustring> prototypeNames;
+  for (const Object *prototype : _prototypes) {
+    prototypeNames.insert(prototype->name);
+  }
+  std::vector<Object *> objects;
+  objects.reserve(scene->objects.size() + _prototypes.size());
   for (Object *object : scene->objects) {
+    if (!prototypeNames.count(object->name)) {
+      objects.push_back(object);
+    }
+  }
+  objects.insert(objects.end(), _prototypes.begin(), _prototypes.end());
+  bool prototypesChanged = false;
+  for (Object *object : objects) {
     std::array<uint, 2> objectSet = {0, 0};
     std::pair<TfToken, TfToken> links;
     /* Lights, and mesh lights (cylinder lights, geometry lights) by their name. Geometry lights
@@ -948,8 +978,16 @@ void HdCyclesSession::UpdateLightLinking()
     object->set_light_set_membership(membership(0, links.first));
     object->set_shadow_set_membership(membership(1, links.second));
     if (object->is_modified()) {
-      object->tag_update(scene);
+      if (_prototypes.count(object)) {
+        prototypesChanged = true;
+      }
+      else {
+        object->tag_update(scene);
+      }
     }
+  }
+  if (prototypesChanged) {
+    InstanceExpansion::get(scene)->tag_update(scene);
   }
 }
 
@@ -1002,6 +1040,7 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
 
   std::unordered_map<int, const Pass *> passOfType;
   std::vector<std::pair<string, string>> primvarAovs;
+  std::vector<TfToken> idAovs;
   bool motionPassBound = false;
   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
     const string sourceName = GetSourceName(aovBinding).GetString();
@@ -1070,9 +1109,12 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
         primvarAovs.emplace_back(aovBinding.aovName.GetString(), primvar);
       }
       else {
-        // Karma's prim ID is the primId AOV every shader writes
-        const TfToken &passName = sourceName == TfToken("ray:primid") ? HdAovTokens->primId :
-                                                                         sourceName;
+        // Karma's prim ID is the primId AOV
+        const TfToken idAov = GetIdAov(sourceName);
+        const TfToken &passName = idAov.IsEmpty() ? sourceName : idAov;
+        if (!idAov.IsEmpty() && std::find(idAovs.begin(), idAovs.end(), idAov) == idAovs.end()) {
+          idAovs.push_back(idAov);
+        }
         if (passName != aovBinding.aovName) {
           pass->set_name(ustring(passName.GetString()));
           _passNames[aovBinding.aovName] = passName.GetString();
@@ -1120,9 +1162,10 @@ bool HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
     RequestResync(false, true);
   }
 
-  const bool primvarAovsChanged = primvarAovs != _primvarAovs;
+  const bool changed = primvarAovs != _primvarAovs || idAovs != _idAovs;
   _primvarAovs = std::move(primvarAovs);
-  return primvarAovsChanged;
+  _idAovs = std::move(idAovs);
+  return changed;
 }
 
 std::vector<float> HdCyclesSession::GetMotionTimes(const float shutterOpen,
@@ -1162,34 +1205,43 @@ std::vector<float> HdCyclesSession::GetMotionTimes(const float shutterOpen,
   return times;
 }
 
-void HdCyclesSession::SetRenderSettingsPrimvarAovs(const SdfPath &id,
-                                                   const bool active,
-                                                   std::vector<std::pair<string, string>> &&aovs)
+void HdCyclesSession::SetRenderSettingsAovs(const SdfPath &id,
+                                            const bool active,
+                                            std::vector<std::pair<string, string>> &&primvarAovs,
+                                            std::vector<TfToken> &&idAovs)
 {
-  if (aovs.empty() && !active) {
-    _renderSettingsPrimvarAovs.erase(id);
+  if (primvarAovs.empty() && idAovs.empty() && !active) {
+    _renderSettingsAovs.erase(id);
   }
   else {
-    _renderSettingsPrimvarAovs[id] = {active, std::move(aovs)};
+    _renderSettingsAovs[id] = {active, std::move(primvarAovs), std::move(idAovs)};
   }
 
-  std::vector<std::pair<string, string>> primvarAovs;
-  for (const auto &[path, settings] : _renderSettingsPrimvarAovs) {
-    if (settings.first) {
-      primvarAovs = settings.second;
-      break;
-    }
-    for (const auto &aov : settings.second) {
-      if (std::find(primvarAovs.begin(), primvarAovs.end(), aov) == primvarAovs.end()) {
-        primvarAovs.push_back(aov);
+  std::vector<std::pair<string, string>> allPrimvarAovs;
+  std::vector<TfToken> allIdAovs;
+  const auto addAll = [](auto &all, const auto &aovs) {
+    for (const auto &aov : aovs) {
+      if (std::find(all.begin(), all.end(), aov) == all.end()) {
+        all.push_back(aov);
       }
     }
+  };
+  for (const auto &[path, settings] : _renderSettingsAovs) {
+    if (settings.active) {
+      allPrimvarAovs = settings.primvarAovs;
+      allIdAovs = settings.idAovs;
+      break;
+    }
+    addAll(allPrimvarAovs, settings.primvarAovs);
+    addAll(allIdAovs, settings.idAovs);
   }
 
-  if (primvarAovs != _primvarAovs) {
-    _primvarAovs = std::move(primvarAovs);
+  if (allPrimvarAovs != _primvarAovs || allIdAovs != _idAovs) {
+    _primvarAovs = std::move(allPrimvarAovs);
+    _idAovs = std::move(allIdAovs);
     UpdateDefaultSurface();
-    /* Every shader writes the primvar AOVs, and geometry exports the primvars shaders read. */
+    /* Every shader writes the primvar and ID AOVs, and geometry exports the primvars and IDs
+     * shaders read. */
     RequestResync(true, true);
   }
 }
@@ -1249,7 +1301,7 @@ void HdCyclesSession::UpdateDefaultSurface(unique_ptr<ShaderGraph> graph)
     }
   }
 
-  HdCyclesMaterial::AddIdAOVs(graph.get());
+  HdCyclesMaterial::AddIdAOVs(graph.get(), _idAovs);
   HdCyclesMaterial::AddPrimvarAOVs(graph.get(), _primvarAovs);
   const AttributeRequestSet attributes = scene->default_surface->attributes;
   scene->default_surface->set_graph(std::move(graph));

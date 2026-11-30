@@ -247,6 +247,13 @@ struct DEGObjectIterSettings {
    * instances are in it). Pointers in this span should be the original data-block.
    */
   Set<const Object *> *included_objects;
+
+  /**
+   * USDNODES: objects (original data-blocks) whose instances the caller places by itself — Cycles' instance arrays
+   * (USD Nodes plan 32): the iterator gives the object but makes no dupli list for it (a million instances cost the
+   * list, and every copy the caller would skip). Null: none (the settings are zero-initialized, also by MEM_callocN).
+   */
+  const Set<const Object *> *objects_without_duplis;
 };
 
 /**

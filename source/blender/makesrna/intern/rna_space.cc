@@ -1544,6 +1544,60 @@ static IDProperty **rna_View3DShading_idprops(PointerRNA *ptr)
   return &shading->prop;
 }
 
+/* USDNODES: a viewport given its own engine keeps its shading as the look the engine shows and is
+ * Rendered by it from now on; one whose own engine is taken away gets that look back as its
+ * shading (whatever the scene's engine offers). Decided by the name, not by the engine being
+ * registered: an engine named before its add-on registers it (load order, a reload) still finds
+ * the viewport Rendered, by the scene's engine until then. Only a screen's viewports have one. */
+static void rna_3DViewShading_render_engine_set(PointerRNA *ptr, const char *value)
+{
+  if (ptr->owner_id == nullptr || GS(ptr->owner_id->name) != ID_SCR) {
+    return;
+  }
+  View3DShading *shading = static_cast<View3DShading *>(ptr->data);
+  const bool had_own_engine = shading->render_engine[0] != '\0';
+  STRNCPY(shading->render_engine, value);
+  const bool has_own_engine = shading->render_engine[0] != '\0';
+  if (has_own_engine && !had_own_engine) {
+    shading->render_engine_shading = shading->type;
+    shading->type = OB_RENDER;
+  }
+  else if (had_own_engine && !has_own_engine) {
+    if (shading->render_engine_shading) {
+      shading->type = shading->render_engine_shading;
+    }
+    shading->render_engine_shading = eDrawType(0);
+  }
+}
+
+/* USDNODES: another engine draws this viewport now: free its engine. */
+static void rna_3DViewShading_render_engine_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  ID *id = ptr->owner_id;
+  if (GS(id->name) != ID_SCR) {
+    return;
+  }
+  View3DShading *shading = static_cast<View3DShading *>(ptr->data);
+  bScreen *screen = id_cast<bScreen *>(ptr->owner_id);
+  for (ScrArea &area : screen->areabase) {
+    for (SpaceLink &sl : area.spacedata) {
+      if (sl.spacetype == SPACE_VIEW3D && &((View3D *)&sl)->shading == shading) {
+        ED_render_engine_area_exit(bmain, &area);
+        ED_area_tag_redraw(&area);
+        return;
+      }
+    }
+  }
+}
+
+/* USDNODES: a viewport drawn by its own engine stays Rendered; its buttons choose the shading
+ * the engine shows (#View3DShading.render_engine_shading). */
+static bool rna_3DViewShading_own_engine(PointerRNA *ptr)
+{
+  return ptr->owner_id && GS(ptr->owner_id->name) == ID_SCR &&
+         ED_view3d_shading_has_own_engine(static_cast<View3DShading *>(ptr->data));
+}
+
 static void rna_3DViewShading_type_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   ID *id = ptr->owner_id;
@@ -1619,6 +1673,10 @@ static int rna_3DViewShading_type_get(PointerRNA *ptr)
   RenderEngineType *type = (scene) ? RE_engines_find(scene->r.engine) : nullptr;
   View3DShading *shading = static_cast<View3DShading *>(ptr->data);
 
+  /* USDNODES: a viewport's own engine. */
+  if (rna_3DViewShading_own_engine(ptr)) {
+    return shading->render_engine_shading ? shading->render_engine_shading : int(OB_RENDER);
+  }
   if (scene == nullptr || BKE_scene_uses_blender_eevee(scene)) {
     return shading->type;
   }
@@ -1638,6 +1696,11 @@ static int rna_3DViewShading_type_get(PointerRNA *ptr)
 static void rna_3DViewShading_type_set(PointerRNA *ptr, int value)
 {
   View3DShading *shading = static_cast<View3DShading *>(ptr->data);
+  /* USDNODES: a viewport's own engine. */
+  if (rna_3DViewShading_own_engine(ptr)) {
+    shading->render_engine_shading = eDrawType(value);
+    return;
+  }
   if (value != shading->type && value == OB_RENDER) {
     shading->prev_type = shading->type;
   }
@@ -1658,7 +1721,8 @@ static const EnumPropertyItem *rna_3DViewShading_type_itemf(bContext * /*C*/,
   RNA_enum_items_add_value(&item, &totitem, rna_enum_shading_type_items, OB_WIRE);
   RNA_enum_items_add_value(&item, &totitem, rna_enum_shading_type_items, OB_SOLID);
 
-  if (scene == nullptr || BKE_scene_uses_blender_eevee(scene)) {
+  /* USDNODES: a viewport's own engine shows all four. */
+  if (scene == nullptr || BKE_scene_uses_blender_eevee(scene) || rna_3DViewShading_own_engine(ptr)) {
     RNA_enum_items_add_value(&item, &totitem, rna_enum_shading_type_items, OB_MATERIAL);
     RNA_enum_items_add_value(&item, &totitem, rna_enum_shading_type_items, OB_RENDER);
   }
@@ -5194,6 +5258,19 @@ static void rna_def_space_view3d_shading(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Shader AOV Name", "Name of the active Shader AOV");
   RNA_def_property_flag(prop, PROP_HIDDEN);
   RNA_def_property_update(prop, NC_SPACE | ND_SPACE_VIEW3D, nullptr);
+
+  /* USDNODES: the viewport's own engine (USD Nodes plan 29 > H). */
+  prop = RNA_def_property(srna, "render_engine", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "render_engine");
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_3DViewShading_render_engine_set");
+  RNA_def_property_ui_text(prop,
+                           "Render Engine",
+                           "The render engine drawing this viewport in every shading (its "
+                           "identifier); the shading buttons choose what it shows. Empty: Blender's "
+                           "own drawing");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(
+      prop, NC_SPACE | ND_SPACE_VIEW3D | NS_VIEW3D_SHADING, "rna_3DViewShading_render_engine_update");
 
   prop = RNA_def_property(srna, "use_compositor", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_sdna(prop, nullptr, "use_compositor");

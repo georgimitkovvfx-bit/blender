@@ -27,6 +27,9 @@ class PickTaskDelegate {
                    pxr::HdRetainedSceneIndexRefPtr task_scene_index,
                    pxr::SdfPath const &task_id);
 
+  /* USDNODES: the render tags (USD purposes) picked: those the viewport draws (plan 29 > H). */
+  void set_render_tags(const pxr::TfTokenVector &render_tags);
+
   /**
    * The hit nearest to the centre of the frustum `view` and `projection` describe (a few pixels
    * around the picked one); false when nothing is there.

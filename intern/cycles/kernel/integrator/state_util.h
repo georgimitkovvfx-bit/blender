@@ -131,6 +131,8 @@ ccl_device_forceinline void integrator_state_write_shadow_ray_self(
 
   INTEGRATOR_STATE_WRITE(state, shadow_ray, self_light_object) = ray->self.light_object;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, self_light_prim) = ray->self.light_prim;
+  INTEGRATOR_STATE_WRITE(state, shadow_ray, self_instance) = ray->self.instance;
+  INTEGRATOR_STATE_WRITE(state, shadow_ray, self_light_instance) = ray->self.light_instance;
 }
 
 ccl_device_forceinline void integrator_state_read_shadow_ray_self(
@@ -142,6 +144,8 @@ ccl_device_forceinline void integrator_state_read_shadow_ray_self(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, prim);
   ray->self.light_object = INTEGRATOR_STATE(state, shadow_ray, self_light_object);
   ray->self.light_prim = INTEGRATOR_STATE(state, shadow_ray, self_light_prim);
+  ray->self.instance = INTEGRATOR_STATE(state, shadow_ray, self_instance);
+  ray->self.light_instance = INTEGRATOR_STATE(state, shadow_ray, self_light_instance);
 }
 
 /* Intersection */
@@ -166,6 +170,8 @@ ccl_device_forceinline void integrator_state_write_isect(
                 "Generated packed_isect struct is misaligned with Intersection struct");
   static_assert(offsetof(packed_isect, type) == offsetof(Intersection, type),
                 "Generated packed_isect struct is misaligned with Intersection struct");
+  static_assert(offsetof(packed_isect, instance) == offsetof(Intersection, instance),
+                "Generated packed_isect struct is misaligned with Intersection struct");
 #else
   INTEGRATOR_STATE_WRITE(state, isect, t) = isect->t;
   INTEGRATOR_STATE_WRITE(state, isect, u) = isect->u;
@@ -173,6 +179,7 @@ ccl_device_forceinline void integrator_state_write_isect(
   INTEGRATOR_STATE_WRITE(state, isect, object) = isect->object;
   INTEGRATOR_STATE_WRITE(state, isect, prim) = isect->prim;
   INTEGRATOR_STATE_WRITE(state, isect, type) = isect->type;
+  INTEGRATOR_STATE_WRITE(state, isect, instance) = isect->instance;
 #endif
 }
 
@@ -185,6 +192,7 @@ ccl_device_forceinline void integrator_state_read_isect(
   isect->prim = INTEGRATOR_STATE(state, isect, prim);
   isect->object = INTEGRATOR_STATE(state, isect, object);
   isect->type = INTEGRATOR_STATE(state, isect, type);
+  isect->instance = INTEGRATOR_STATE(state, isect, instance);
   isect->u = INTEGRATOR_STATE(state, isect, u);
   isect->v = INTEGRATOR_STATE(state, isect, v);
   isect->t = INTEGRATOR_STATE(state, isect, t);
@@ -196,7 +204,8 @@ ccl_device_forceinline VolumeStack integrator_state_read_volume_stack(ConstInteg
                                                                       const int i)
 {
   VolumeStack entry = {INTEGRATOR_STATE_ARRAY(state, volume_stack, i, object),
-                       INTEGRATOR_STATE_ARRAY(state, volume_stack, i, shader)};
+                       INTEGRATOR_STATE_ARRAY(state, volume_stack, i, shader),
+                       INTEGRATOR_STATE_ARRAY(state, volume_stack, i, instance)};
   return entry;
 }
 
@@ -206,6 +215,7 @@ ccl_device_forceinline void integrator_state_write_volume_stack(IntegratorState 
 {
   INTEGRATOR_STATE_ARRAY_WRITE(state, volume_stack, i, object) = entry.object;
   INTEGRATOR_STATE_ARRAY_WRITE(state, volume_stack, i, shader) = entry.shader;
+  INTEGRATOR_STATE_ARRAY_WRITE(state, volume_stack, i, instance) = entry.instance;
 }
 
 ccl_device_forceinline bool integrator_state_volume_stack_is_empty(KernelGlobals kg,
@@ -228,6 +238,8 @@ ccl_device_forceinline void integrator_state_copy_volume_stack_to_shadow(
       INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_volume_stack, index, object) =
           INTEGRATOR_STATE_ARRAY(state, volume_stack, index, object);
       INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_volume_stack, index, shader) = shader;
+      INTEGRATOR_STATE_ARRAY_WRITE(shadow_state, shadow_volume_stack, index, instance) =
+          INTEGRATOR_STATE_ARRAY(state, volume_stack, index, instance);
 
       ++index;
     } while (shader != SHADER_NONE);
@@ -247,6 +259,8 @@ ccl_device_forceinline void integrator_state_copy_volume_stack(KernelGlobals kg,
       INTEGRATOR_STATE_ARRAY_WRITE(to_state, volume_stack, index, object) = INTEGRATOR_STATE_ARRAY(
           state, volume_stack, index, object);
       INTEGRATOR_STATE_ARRAY_WRITE(to_state, volume_stack, index, shader) = shader;
+      INTEGRATOR_STATE_ARRAY_WRITE(to_state, volume_stack, index, instance) =
+          INTEGRATOR_STATE_ARRAY(state, volume_stack, index, instance);
 
       ++index;
     } while (shader != SHADER_NONE);
@@ -257,7 +271,8 @@ ccl_device_forceinline VolumeStack
 integrator_state_read_shadow_volume_stack(ConstIntegratorShadowState state, const int i)
 {
   VolumeStack entry = {INTEGRATOR_STATE_ARRAY(state, shadow_volume_stack, i, object),
-                       INTEGRATOR_STATE_ARRAY(state, shadow_volume_stack, i, shader)};
+                       INTEGRATOR_STATE_ARRAY(state, shadow_volume_stack, i, shader),
+                       INTEGRATOR_STATE_ARRAY(state, shadow_volume_stack, i, instance)};
   return entry;
 }
 
@@ -275,6 +290,7 @@ ccl_device_forceinline void integrator_state_write_shadow_volume_stack(Integrato
 {
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_volume_stack, i, object) = entry.object;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_volume_stack, i, shader) = entry.shader;
+  INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_volume_stack, i, instance) = entry.instance;
 }
 
 #endif /* __VOLUME__ */
@@ -292,6 +308,7 @@ ccl_device_forceinline void integrator_state_write_shadow_isect(
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, object) = isect->object;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, prim) = isect->prim;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, type) = isect->type;
+  INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, instance) = isect->instance;
 }
 
 ccl_device_forceinline void integrator_state_read_shadow_isect(
@@ -302,6 +319,7 @@ ccl_device_forceinline void integrator_state_read_shadow_isect(
   isect->prim = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, prim);
   isect->object = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, object);
   isect->type = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, type);
+  isect->instance = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, instance);
   isect->u = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, u);
   isect->v = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, v);
   isect->t = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, t);

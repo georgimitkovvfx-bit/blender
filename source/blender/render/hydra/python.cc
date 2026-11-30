@@ -274,6 +274,73 @@ static PyObject *engine_stage_time_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* USDNODES: whether the engine renders a kept stage's lights (a viewport's look, plan 29 › H). */
+static PyObject *engine_stage_lights_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  char *key;
+  int enabled;
+  if (!PyArg_ParseTuple(args, "Osp:engine_stage_lights", &pyengine, &key, &enabled)) {
+    return nullptr;
+  }
+  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_lights(key, enabled)) {
+    PyErr_Format(PyExc_KeyError, "engine_stage_lights: no stage '%s'", key);
+    return nullptr;
+  }
+  Py_RETURN_NONE;
+}
+
+/* USDNODES: how the viewport draws geometry, a Hydra repr ("smoothHull", "refinedWire",
+ * "wireOnSurf", ...; plan 29 › H). Storm only. */
+static PyObject *engine_set_repr_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  char *repr;
+  if (!PyArg_ParseTuple(args, "Os:engine_set_repr", &pyengine, &repr)) {
+    return nullptr;
+  }
+  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->set_repr(repr);
+  Py_RETURN_NONE;
+}
+
+/* USDNODES: the render tags drawn and picked — USD's purposes: "geometry" (default), "render",
+ * "proxy", "guide" (plan 29 › H). */
+static PyObject *engine_set_render_tags_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine, *pytags;
+  if (!PyArg_ParseTuple(args, "OO:engine_set_render_tags", &pyengine, &pytags)) {
+    return nullptr;
+  }
+  PyObject *sequence = PySequence_Fast(pytags, "engine_set_render_tags: tags must be a sequence");
+  if (sequence == nullptr) {
+    return nullptr;
+  }
+  pxr::TfTokenVector tags;
+  for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(sequence); i++) {
+    const char *text = PyUnicode_AsUTF8(PySequence_Fast_GET_ITEM(sequence, i));
+    if (text == nullptr) {
+      Py_DECREF(sequence);
+      return nullptr;
+    }
+    tags.push_back(pxr::TfToken(text));
+  }
+  Py_DECREF(sequence);
+  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->set_render_tags(tags);
+  Py_RETURN_NONE;
+}
+
+/* USDNODES: a light at the camera, as usdview's default lighting (Storm; plan 29 › H). */
+static PyObject *engine_headlight_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine;
+  int enabled;
+  if (!PyArg_ParseTuple(args, "Op:engine_headlight", &pyengine, &enabled)) {
+    return nullptr;
+  }
+  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->set_headlight(enabled);
+  Py_RETURN_NONE;
+}
+
 /* USDNODES: the prim under a pixel (plan 29 › C): None, or (key, path, instance index, depth,
  * path in the render index). The matrices are 16 numbers each in USD's order (row vectors), as
  * `root_matrix`; `x` / `y` count from the lower left of an image of `width` x `height`. */
@@ -387,6 +454,10 @@ static PyMethodDef methods[] = {
      ""},
     {"engine_stage_remove", engine_stage_remove_func, METH_VARARGS, ""},
     {"engine_stage_time", engine_stage_time_func, METH_VARARGS, ""},
+    {"engine_stage_lights", engine_stage_lights_func, METH_VARARGS, ""}, /* USDNODES */
+    {"engine_set_repr", engine_set_repr_func, METH_VARARGS, ""},         /* USDNODES */
+    {"engine_headlight", engine_headlight_func, METH_VARARGS, ""},       /* USDNODES */
+    {"engine_set_render_tags", engine_set_render_tags_func, METH_VARARGS, ""}, /* USDNODES */
     {"engine_pick", engine_pick_func, METH_VARARGS, ""},
     {"engine_pick_enable", engine_pick_enable_func, METH_VARARGS, ""},
     {"engine_selection_set", engine_selection_set_func, METH_VARARGS, ""},
@@ -420,7 +491,16 @@ PyObject *BPyInit_hydra()
    * ask `"name" in _bpy_hydra.features` instead of checking versions; official Blender has no such
    * attribute. A name is added by the commit that adds the feature. */
   PyObject *features = PyFrozenSet_New(nullptr);
-  for (const char *name : {"stage", "viewport_depth", "pick", "selection", "tree_view", "stage_editor"}) {
+  for (const char *name : {"stage",
+                           "viewport_depth",
+                           "pick",
+                           "selection",
+                           "tree_view",
+                           "stage_editor",
+                           "cycles_usd_proxies",
+                           "viewport_engine",
+                           "viewport_looks",
+                           "render_tags"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);

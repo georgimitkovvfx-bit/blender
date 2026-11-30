@@ -82,7 +82,15 @@ BlenderSync::BlenderSync(blender::RenderEngine &b_engine,
   max_subdivisions = RNA_int_get(&cscene, "max_subdivisions");
 }
 
-BlenderSync::~BlenderSync() = default;
+BlenderSync::~BlenderSync()
+{
+  /* Their nodes leave the scene now, before the scene goes: locked, as a viewport may still render. */
+  const thread_scoped_lock lock(scene->mutex);
+  free_instance_arrays();
+#ifdef WITH_CYCLES_USD_STAGE
+  free_usd_stage();
+#endif
+}
 
 void BlenderSync::reset(blender::Main &b_data, blender::Scene &b_scene)
 {
@@ -148,6 +156,8 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
     /* Object */
     else if (b_id->id_type() == blender::ID_OB) {
       blender::Object *b_ob = blender::id_cast<blender::Object *>(b_id);
+      /* Instance arrays placing it are made again (instance_arrays.cpp). */
+      instance_arrays_updated_.insert(instance_arrays_uid(*b_ob));
       const bool can_have_geometry = object_can_have_geometry(*b_ob);
       const bool is_light = !can_have_geometry && object_is_light(*b_ob);
 
@@ -337,6 +347,9 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
   geometry_synced.clear(); /* use for objects and motion sync */
 
   sync_objects_and_motion(b_render, b_depsgraph, b_screen, b_v3d, b_rv3d, width, height);
+#ifdef WITH_CYCLES_USD_STAGE
+  sync_usd_stage(*b_scene, frame);
+#endif
 
   geometry_synced.clear();
 

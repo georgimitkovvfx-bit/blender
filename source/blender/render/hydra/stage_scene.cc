@@ -6,6 +6,9 @@
 
 #include "stage_scene.hh"
 
+#include <pxr/imaging/hd/lightSchema.h>
+#include <pxr/imaging/hd/retainedDataSource.h>
+#include <pxr/imaging/hd/tokens.h>
 #include <pxr/usdImaging/usdImaging/sceneIndices.h>
 
 namespace blender::render::hydra {
@@ -24,7 +27,15 @@ StageScene::StageScene(pxr::HdRenderIndex *render_index,
   const pxr::UsdImagingSceneIndices indices = pxr::UsdImagingCreateSceneIndices(info);
   stage_scene_index_ = indices.stageSceneIndex;
   selection_scene_index_ = indices.selectionSceneIndex;
-  final_scene_index_ = indices.finalSceneIndex;
+  pxr::TfTokenVector light_types = pxr::HdLightPrimTypeTokens();
+  light_types.push_back(pxr::HdPrimTypeTokens->light);
+  light_pruning_ = pxr::HdsiPrimTypePruningSceneIndex::New(
+      indices.finalSceneIndex,
+      pxr::HdRetainedContainerDataSource::New(
+          pxr::HdsiPrimTypePruningSceneIndexTokens->primTypes,
+          pxr::HdRetainedTypedSampledDataSource<pxr::TfTokenVector>::New(light_types)));
+  light_pruning_->SetEnabled(false);
+  final_scene_index_ = light_pruning_;
   /* Prefixed, so that several stages and Blender's own scene never share a path. */
   render_index_->InsertSceneIndex(final_scene_index_, prefix_);
 }
@@ -52,6 +63,11 @@ void StageScene::set_scene_time(const double time_code)
   if (!time_is_set_) {
     stage_scene_index_->SetTime(pxr::UsdTimeCode(time_code));
   }
+}
+
+void StageScene::set_lights(const bool enabled)
+{
+  light_pruning_->SetEnabled(!enabled);
 }
 
 void StageScene::set_selection(const pxr::SdfPathVector &paths)

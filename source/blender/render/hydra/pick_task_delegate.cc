@@ -124,7 +124,12 @@ PickTaskDelegate::PickTaskDelegate(pxr::HdRenderIndex *render_index,
       task_scene_index_(std::move(task_scene_index)),
       task_id_(task_id)
 {
-  const pxr::TfTokenVector render_tags = {pxr::HdRenderTagTokens->geometry};
+  set_render_tags({pxr::HdRenderTagTokens->geometry});
+}
+
+void PickTaskDelegate::set_render_tags(const pxr::TfTokenVector &render_tags)
+{
+  /* USDNODES: the prims drawn are the prims picked (plan 29 > H). */
   pxr::HdContainerDataSourceHandle task_ds =
       pxr::HdLegacyTaskSchema::Builder()
           .SetFactory(
@@ -139,6 +144,7 @@ PickTaskDelegate::PickTaskDelegate(pxr::HdRenderIndex *render_index,
                                 pxr::HdPrimTypeTokens->task,
                                 pxr::HdRetainedContainerDataSource::New(
                                     pxr::HdLegacyTaskSchema::GetSchemaToken(), task_ds)}});
+  task_scene_index_->DirtyPrims({{task_id_, pxr::HdLegacyTaskSchema::GetRenderTagsLocator()}});
 }
 
 bool PickTaskDelegate::pick(pxr::HdEngine *engine,

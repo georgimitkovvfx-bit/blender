@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "scene/object.h"
+#include "scene/instance.h"
 
 #include "device/device.h"
 #include "kernel/types.h"
@@ -168,6 +169,12 @@ void Object::update_motion(const Scene::MotionType need_motion)
 
 void Object::compute_bounds(bool motion_blur)
 {
+  /* A nested object is at all its placements (ADR 0082). */
+  if (instance_root) {
+    bounds = InstanceExpansion::chain_bounds(this);
+    return;
+  }
+
   const BoundBox mbounds = geometry->bounds;
 
   if (motion_blur && use_motion()) {
@@ -719,7 +726,11 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   kobject.num_tfm_steps = ob->motion.size();
   kobject.numverts = object_num_motion_verts(geom);
   if (geom->is_mesh() || geom->is_volume()) {
-    kobject.mesh_volume.volume_density = object_volume_density(tfm, geom);
+    /* A nested object's placements each have a scale of their own: the kernel's from their transforms. */
+    kobject.mesh_volume.volume_density = (ob->instance_root && geom->is_volume() &&
+                                          static_cast<Volume *>(geom)->get_object_space()) ?
+                                             -1.0f :
+                                             object_volume_density(tfm, geom);
     kobject.mesh_volume.num_prims = static_cast<Mesh *>(geom)->num_triangles();
     kobject.mesh_volume.normal_offset = ATTR_STD_NOT_FOUND;
   }
@@ -751,6 +762,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   /* Object flag. */
   if (ob->use_holdout) {
     flag |= SD_OBJECT_HOLDOUT_MASK;
+  }
+  if (ob->instance_root) {
+    flag |= SD_OBJECT_NESTED;
   }
   state->object_flag[ob->index] = flag;
 
@@ -984,6 +998,9 @@ void ObjectManager::device_update(Device *device,
     progress.set_status("Updating Objects", "Copying Transformations to device");
     device_update_transforms(dscene, scene, progress);
   }
+
+  /* The instance arrays of nested objects, by object index (USD Nodes ADR 0082 › E2). */
+  InstanceExpansion::device_update(dscene, scene);
 
   for (Object *object : scene->objects) {
     object->clear_modified();
@@ -1260,6 +1277,17 @@ void ObjectManager::device_free(Device * /*unused*/, DeviceScene *dscene, bool f
   dscene->object_motion.free_if_need_realloc(force_free);
   dscene->object_flag.free_if_need_realloc(force_free);
   dscene->object_prim_offset.free_if_need_realloc(force_free);
+  dscene->object_instance.free_if_need_realloc(force_free);
+  dscene->instance_levels.free_if_need_realloc(force_free);
+  dscene->instance_transforms.free_if_need_realloc(force_free);
+  dscene->instance_colors.free_if_need_realloc(force_free);
+  dscene->instance_random_ids.free_if_need_realloc(force_free);
+  dscene->instance_placement_random_ids.free_if_need_realloc(force_free);
+  dscene->instance_dupli.free_if_need_realloc(force_free);
+  dscene->instance_motion.free_if_need_realloc(force_free);
+  dscene->instance_inverse_transforms.free_if_need_realloc(force_free);
+  dscene->instance_attributes.free_if_need_realloc(force_free);
+  dscene->instance_attribute_values.free_if_need_realloc(force_free);
 }
 
 void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, Progress &progress)
@@ -1300,8 +1328,9 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
      * Could be solved by moving reference counter to Geometry.
      */
     Geometry *geom = object->geometry;
+    /* A nested object's geometry is placed many times (InstanceExpansion), in its own space. */
     bool apply = (geometry_users[geom] == 1) && !geom->has_surface_bssrdf &&
-                 !geom->has_true_displacement();
+                 !geom->has_true_displacement() && !object->instance_root;
 
     if (geom->is_mesh()) {
       Mesh *mesh = static_cast<Mesh *>(geom);

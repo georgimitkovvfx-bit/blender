@@ -51,6 +51,7 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
     ((aoFactor, "cycles:ao_factor")) \
     ((houdiniViewport, "houdini:viewport")) \
     ((windowDepth, "cycles:viewport:window_depth")) \
+    ((instanceArrays, "cycles:instance_arrays")) \
     ((sunIntensityScale, "cycles:light:sun_intensity_scale")) \
     ((domeCameraVisibleDefault, "cycles:background:camera_visible_default")) \
     (resolution) \
@@ -75,7 +76,8 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
  public:
   HdCyclesDelegate(const PXR_NS::HdRenderSettingsMap &settingsMap,
                    CCL_NS::Session *session_ = nullptr,
-                   const bool keep_nodes = false);
+                   const bool keep_nodes = false,
+                   const bool embedded = false);
   ~HdCyclesDelegate() override;
 
   void SetDrivers(const PXR_NS::HdDriverVector &drivers) override;

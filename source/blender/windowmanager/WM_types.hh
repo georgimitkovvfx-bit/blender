@@ -1317,6 +1317,9 @@ enum eWM_DragDataType : int8_t {
   WM_DRAG_NODE_TREE_INTERFACE,
   WM_DRAG_BONE_COLLECTION,
   WM_DRAG_SHAPE_KEY,
+  /** USDNODES: a row of a Python tree view (`bpy_tree_view.cc`), an #std::string the view reads;
+   * not #WM_DRAG_STRING, which text fields and editors take as text. */
+  WM_DRAG_PYTHON_VIEW_ITEM,
 };
 
 enum eWM_DragFlags {

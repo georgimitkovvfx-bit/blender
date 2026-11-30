@@ -94,6 +94,16 @@ class Engine {
                  bool show_blender_scene);
   void stage_remove(const std::string &key);
   bool stage_time(const std::string &key, double time_code);
+  /* USDNODES: whether a kept stage's lights are rendered (a viewport's look, plan 29 > H); false
+   * when there is no stage with this key. */
+  bool stage_lights(const std::string &key, bool enabled);
+  /* USDNODES: how the viewport's render task draws geometry: a Hydra repr ("smoothHull",
+   * "refinedWire", "wireOnSurf", ...). Storm draws them; other render delegates ignore it. */
+  void set_repr(const std::string &repr);
+  /* USDNODES: the render tags (USD purposes) drawn and picked (plan 29 > H). */
+  void set_render_tags(const pxr::TfTokenVector &tags);
+  /* USDNODES: a light at the camera (Storm only; plan 29 > H). */
+  void set_headlight(bool enabled);
 
   /* USDNODES: the prims of a kept stage the renderer highlights (plan 29 › C), by their paths in
    * the stage; false when there is no stage with this key. Storm only: other render delegates

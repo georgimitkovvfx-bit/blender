@@ -4517,6 +4517,8 @@ static void gesture_box_modal_keymap(wmKeyConfig *keyconf)
   WM_modalkeymap_assign(keymap, "NODE_OT_viewer_border");
   WM_modalkeymap_assign(keymap, "PAINT_OT_hide_show");
   WM_modalkeymap_assign(keymap, "OUTLINER_OT_select_box");
+  /* USDNODES: box select in views (USD Nodes plan 29 › D). */
+  WM_modalkeymap_assign(keymap, "UI_OT_view_box_select");
 #if 0 /* Template. */
   WM_modalkeymap_assign(keymap, "SCREEN_OT_box_select");
 #endif

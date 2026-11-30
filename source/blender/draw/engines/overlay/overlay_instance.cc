@@ -73,8 +73,8 @@ void Instance::init()
 
     const bool viewport_uses_workbench = state.v3d->shading.type <= OB_SOLID ||
                                          BKE_scene_uses_blender_workbench(state.scene);
-    const RenderEngineType *engine_type = ED_view3d_engine_type(state.scene,
-                                                                state.v3d->shading.type);
+    const RenderEngineType *engine_type = ED_view3d_engine_type(
+        state.scene, state.v3d->shading.type, state.v3d); /* USDNODES */
     const bool viewport_uses_eevee = STREQ(engine_type->idname, RE_engine_id_BLENDER_EEVEE);
     const bool viewport_engine_provides_depth = engine_type->flag & RE_WRITE_VIEWPORT_DEPTH;
     const bool use_resolution_scaling = BKE_render_preview_pixel_size(&state.scene->r) != 1;

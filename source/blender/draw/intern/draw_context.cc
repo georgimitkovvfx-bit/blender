@@ -1918,7 +1918,8 @@ void DRW_draw_view(const bContext *C)
 
   if (draw_ctx.v3d) {
     Scene *scene = DEG_get_evaluated_scene(depsgraph);
-    RenderEngineType *engine_type = ED_view3d_engine_type(scene, draw_ctx.v3d->shading.type);
+    RenderEngineType *engine_type = ED_view3d_engine_type(
+        scene, draw_ctx.v3d->shading.type, draw_ctx.v3d); /* USDNODES */
 
     draw_ctx.options.draw_background = (scene->r.alphamode == R_ADDSKY) ||
                                        (draw_ctx.v3d->shading.type != OB_RENDER);

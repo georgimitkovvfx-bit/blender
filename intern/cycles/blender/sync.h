@@ -7,6 +7,8 @@
 #include "DNA_userdef_types.h"
 #include "RNA_types.hh"
 
+#include "BLI_set.hh"
+
 #include "blender/id_map.h"
 #include "blender/util.h"
 #include "blender/viewport.h"
@@ -38,6 +40,9 @@ class Scene;
 class Shader;
 class ShaderGraph;
 class TaskPool;
+struct UsdStageSync;
+struct BlenderInstanceArrays;
+class BlenderObjectCulling;
 
 class BlenderSync {
  public:
@@ -55,6 +60,12 @@ class BlenderSync {
   void tag_update();
 
   void set_bake_target(blender::Object &b_object);
+
+  /* The session the USD proxies' stage is synced into (USD Nodes ADR 0087 › F2). */
+  void set_session(Session *session)
+  {
+    session_ = session;
+  }
 
   /* sync */
   void sync_recalc(blender::Depsgraph &b_depsgraph,
@@ -271,6 +282,44 @@ class BlenderSync {
   BlenderViewportParameters viewport_parameters;
 
   Scene *scene;
+  Session *session_ = nullptr;
+  /* USD proxies (usd_stage.cpp): the stage of the add-on's proxy layer in this scene, or null. */
+  UsdStageSync *usd_stage_ = nullptr;
+  /* Geometry Nodes instances as instance arrays (instance_arrays.cpp, USD Nodes plan 32): the arrays and prototypes
+   * made this sync, and the owners whose copies the object loop skips. */
+  BlenderInstanceArrays *instance_arrays_ = nullptr;
+  set<uint32_t> instance_array_owners_; /* by session id */
+  /* Objects updated since the last sync (sync_recalc), by session id: owners placing one of them are made again. */
+  set<uint32_t> instance_arrays_updated_;
+  void begin_instance_arrays_sync();
+  void sync_instance_array_owners(blender::Depsgraph &b_depsgraph,
+                                  blender::ViewLayer &b_view_layer,
+                                  blender::View3D *b_v3d,
+                                  float motion_time,
+                                  BlenderObjectCulling &culling,
+                                  blender::Set<const blender::Object *> &owners);
+  void end_instance_arrays_sync();
+  bool instance_arrays_enabled() const;
+  static uint32_t instance_arrays_uid(const blender::Object &b_ob);
+  bool sync_instance_arrays(blender::ViewLayer &b_view_layer,
+                            blender::Object &b_ob,
+                            BlenderObjectCulling &culling,
+                            bool render);
+  void sync_instance_arrays_motion(blender::Object &b_ob, float motion_time, bool render);
+  void free_instance_arrays();
+  /* What a copy of `b_ob` placed by `b_parent` renders with (sync_object and the instance arrays' prototypes). */
+  PathRayVisibility object_visibility(blender::ViewLayer &b_view_layer,
+                                      blender::Object &b_parent,
+                                      blender::Object &b_ob,
+                                      bool &use_holdout);
+  void sync_object_settings(Object *object,
+                            blender::Object &b_parent,
+                            blender::Object &b_ob,
+                            const BObjectInfo &b_ob_info,
+                            bool use_holdout,
+                            PathRayVisibility visibility);
+  void sync_usd_stage(const blender::Scene &b_scene, float frame);
+  void free_usd_stage();
   bool preview;
   bool use_adaptive_subdivision = false;
   bool use_developer_ui;

@@ -7,6 +7,8 @@
 #include "scene/shader_nodes.h"
 #include "util/colorspace.h"
 
+#include <memory>
+
 #include <pxr/base/tf/getenv.h>
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hd/dataSourceMaterialNetworkInterface.h>
@@ -42,8 +44,9 @@ TF_DEFINE_PRIVATE_TOKENS(MaterialXTokens,
 // clang-format on
 
 /* What a MaterialX value is in the Cycles graph. Vector2 values are 3D vectors with Z = 0, the
- * fourth component of color4 and vector4 values is a separate float. */
-enum class Kind { None, Float, Vec3, Vec4, Closure, String };
+ * fourth component of color4 and vector4 values is a separate float. A matrix (Cycles has no
+ * matrix type) is its rows, each a Vec3 (matrix33) or a Vec4 (matrix44). */
+enum class Kind { None, Float, Vec3, Vec4, Closure, String, Matrix };
 
 Kind KindOf(const std::string &type)
 {
@@ -52,6 +55,9 @@ Kind KindOf(const std::string &type)
   }
   if (type == "color3" || type == "vector3" || type == "vector2") {
     return Kind::Vec3;
+  }
+  if (type == "matrix33" || type == "matrix44") {
+    return Kind::Matrix;
   }
   if (type == "color4" || type == "vector4") {
     return Kind::Vec4;
@@ -85,6 +91,22 @@ struct Val {
   /* Output of chiang_hair_roughness: the Cycles hair roughnesses (longitudinal, azimuthal), from
    * which Cycles computes the variance and logistic scale itself, instead of those. */
   bool hairRoughness = false;
+  /* Output of heighttonormal: Cycles' Bump node, whose Normal is already a world space normal (MaterialX's is a
+   * tangent space normal encoded as a color). The normalmap it feeds (MaterialX's bump) completes the Bump node
+   * instead of decoding that normal again: bumpNode's Distance is linked there, from bumpScale. */
+  ShaderNode *bumpNode = nullptr;
+  std::shared_ptr<Val> bumpScale;
+  /* Rows of a matrix, 3 or 4; none for a zero matrix. */
+  std::shared_ptr<std::vector<Val>> rows;
+  /* Throughput of a BSDF, as MaterialX's GLSL layers them: the share of light that passes it to a base below
+   * (1 - its directional albedo * weight), a float. None: 1. */
+  std::shared_ptr<Val> throughput;
+  /* The closure without its transmission, where it differs (dielectrics that transmit): what a layer over an
+   * opaque base shows of it, the transmitted light going into the base. */
+  std::shared_ptr<Val> opaque;
+  /* The interior of a surface: the VDF a BSDF is layered over (a glass over honey), which Cycles renders as the
+   * material's volume. */
+  std::shared_ptr<Val> interior;
 
   bool isConstant() const
   {
@@ -259,6 +281,13 @@ class Translator {
   {
     if (const SocketType *socket = node->type->find_input(ustring(socketName))) {
       node->set(*socket, ustring(value));
+    }
+  }
+
+  static void SetInt(ShaderNode *node, const char *socketName, const int value)
+  {
+    if (const SocketType *socket = node->type->find_input(ustring(socketName))) {
+      node->set(*socket, value);
     }
   }
 
@@ -454,6 +483,310 @@ class Translator {
     }
   }
 
+  /* Dot product of two values of the same kind, the fourth components included. */
+  Val Dot(const Val &a, const Val &b)
+  {
+    const Val xyz = VMath("dot_product", a, b, Const(0.0f), true);
+    if (a.kind != Kind::Vec4 && b.kind != Kind::Vec4) {
+      return xyz;
+    }
+    return Math("multiply_add", Component(a, 3), Component(b, 3), xyz);
+  }
+
+  /* Matrices. MaterialX's (as its OSL and GLSL code) multiply row vectors: out_j = sum_i in_i m_ij,
+   * the last row is the translation, A * B applies A first. Constant matrices are computed here,
+   * others with Cycles' vector math, row by row. */
+  struct MatC {
+    int n;
+    float m[4][4];
+  };
+
+  static Val MatrixOf(std::vector<Val> rows)
+  {
+    Val v;
+    v.kind = Kind::Matrix;
+    v.rows = std::make_shared<std::vector<Val>>(std::move(rows));
+    return v;
+  }
+
+  static int Size(const Val &m)
+  {
+    return m.rows ? int(m.rows->size()) : 0;
+  }
+
+  static Kind RowKind(const int n)
+  {
+    return n == 4 ? Kind::Vec4 : Kind::Vec3;
+  }
+
+  static Val ConstRow(const float4 &c, const int n)
+  {
+    Val v;
+    v.kind = RowKind(n);
+    v.c = n == 4 ? c : make_float4(c.x, c.y, c.z, 1.0f);
+    return v;
+  }
+
+  /* Row i of an n x n matrix: a missing one (a zero matrix) is zero. */
+  Val Row(const Val &m, const int i, const int n)
+  {
+    if (i < Size(m)) {
+      return Cast((*m.rows)[i], RowKind(n));
+    }
+    return ConstRow(zero_float4(), n);
+  }
+
+  static Val FromMatC(const MatC &c)
+  {
+    std::vector<Val> rows;
+    for (int i = 0; i < c.n; i++) {
+      rows.push_back(ConstRow(make_float4(c.m[i][0], c.m[i][1], c.m[i][2], c.m[i][3]), c.n));
+    }
+    return MatrixOf(std::move(rows));
+  }
+
+  bool ToMatC(const Val &m, const int n, MatC &c)
+  {
+    c.n = n;
+    for (int i = 0; i < n; i++) {
+      const Val row = Row(m, i, n);
+      if (!row.isConstant()) {
+        return false;
+      }
+      for (int j = 0; j < 4; j++) {
+        c.m[i][j] = j < n ? Get(row.c, j) : 0.0f;
+      }
+    }
+    return true;
+  }
+
+  static MatC MulC(const MatC &a, const MatC &b)
+  {
+    MatC c{a.n, {}};
+    for (int i = 0; i < a.n; i++) {
+      for (int j = 0; j < a.n; j++) {
+        for (int k = 0; k < a.n; k++) {
+          c.m[i][j] += a.m[i][k] * b.m[k][j];
+        }
+      }
+    }
+    return c;
+  }
+
+  /* The matrix without one row and one column. */
+  static MatC MinorC(const MatC &a, const int row, const int column)
+  {
+    MatC minor{a.n - 1, {}};
+    for (int i = 0, mi = 0; i < a.n; i++) {
+      if (i == row) {
+        continue;
+      }
+      for (int j = 0, mj = 0; j < a.n; j++) {
+        if (j != column) {
+          minor.m[mi][mj++] = a.m[i][j];
+        }
+      }
+      mi++;
+    }
+    return minor;
+  }
+
+  /* Laplace along the first row: enough for 3 x 3 and 4 x 4. */
+  static float DetC(const MatC &a)
+  {
+    if (a.n == 2) {
+      return a.m[0][0] * a.m[1][1] - a.m[0][1] * a.m[1][0];
+    }
+    float det = 0.0f;
+    for (int j = 0; j < a.n; j++) {
+      det += (j % 2 ? -1.0f : 1.0f) * a.m[0][j] * DetC(MinorC(a, 0, j));
+    }
+    return det;
+  }
+
+  /* Inverse by cofactors, a zero matrix for a singular one (as OSL's 1 / m). */
+  static MatC InverseC(const MatC &a)
+  {
+    MatC inverse{a.n, {}};
+    const float det = DetC(a);
+    if (fabsf(det) < 1e-30f) {
+      return inverse;
+    }
+    for (int i = 0; i < a.n; i++) {
+      for (int j = 0; j < a.n; j++) {
+        inverse.m[j][i] = ((i + j) % 2 ? -1.0f : 1.0f) * DetC(MinorC(a, i, j)) / det;
+      }
+    }
+    return inverse;
+  }
+
+  /* x * row: a row (Vec3 / Vec4) scaled by a float. */
+  Val ScaleRow(const Val &row, const Val &x, const int n)
+  {
+    return Op(RowKind(n), "multiply", "multiply", row, Cast(x, RowKind(n)));
+  }
+
+  /* sum_i v_i row_i over the first `count` rows, plus row `count` when `point`. */
+  Val CombineRows(const Val &m, const int n, const Val &v, const int count, const bool point)
+  {
+    Val sum = ScaleRow(Row(m, 0, n), Component(v, 0), n);
+    for (int i = 1; i < count; i++) {
+      sum = Op(RowKind(n), "add", "add", sum, ScaleRow(Row(m, i, n), Component(v, i), n));
+    }
+    return point ? Op(RowKind(n), "add", "add", sum, Row(m, count, n)) : sum;
+  }
+
+  /* 3 x 3 determinant of three Vec3 rows: a . (b x c). */
+  Val Det3(const Val &a, const Val &b, const Val &c)
+  {
+    return VMath("dot_product", a, VMath("cross_product", b, c), Const(0.0f), true);
+  }
+
+  template<typename InputFn>
+  Val MatrixNode(const std::string &category,
+                 const mx::NodePtr &node,
+                 const InputFn &input,
+                 bool &supported)
+  {
+    const mx::NodeDefPtr nodeDef = NodeDef(node);
+    const auto size = [&](const char *name) {
+      const mx::InputPtr def = nodeDef->getActiveInput(name);
+      return def && def->getType() == "matrix44" ? 4 : 3;
+    };
+    const int n = nodeDef->getType() == "matrix44" ? 4 : size(category == "creatematrix" ? "in4" : "in");
+    MatC a, b;
+    if (category == "add" || category == "subtract") {
+      const Val m1 = input("in1"), m2 = input("in2");
+      const bool scalar = m2.kind != Kind::Matrix;
+      if (ToMatC(m1, n, a) && (scalar ? m2.isConstant() : ToMatC(m2, n, b))) {
+        for (int i = 0; i < n; i++) {
+          for (int j = 0; j < n; j++) {
+            const float y = scalar ? m2.c.x : b.m[i][j];
+            a.m[i][j] += category == "add" ? y : -y;
+          }
+        }
+        return FromMatC(a);
+      }
+      std::vector<Val> rows;
+      for (int i = 0; i < n; i++) {
+        rows.push_back(Op(RowKind(n),
+                          category.c_str(),
+                          category.c_str(),
+                          Row(m1, i, n),
+                          scalar ? Cast(m2, RowKind(n)) : Row(m2, i, n)));
+      }
+      return MatrixOf(std::move(rows));
+    }
+    if (category == "multiply" || category == "divide") {
+      const Val m1 = input("in1"), m2 = input("in2");
+      const bool divide = category == "divide";
+      if (!ToMatC(m2, n, b)) {
+        if (divide) {
+          supported = false; /* The inverse of a varying matrix. */
+          return Val();
+        }
+      }
+      else if (divide) {
+        b = InverseC(b);
+      }
+      if (ToMatC(m1, n, a) && (divide || ToMatC(m2, n, b))) {
+        return FromMatC(MulC(a, b));
+      }
+      const Val right = divide ? FromMatC(b) : m2;
+      std::vector<Val> rows;
+      for (int i = 0; i < n; i++) {
+        rows.push_back(CombineRows(right, n, Row(m1, i, n), n, false));
+      }
+      return MatrixOf(std::move(rows));
+    }
+    if (category == "transpose") {
+      const Val m = input("in");
+      if (ToMatC(m, n, a)) {
+        MatC t{n, {}};
+        for (int i = 0; i < n; i++) {
+          for (int j = 0; j < n; j++) {
+            t.m[i][j] = a.m[j][i];
+          }
+        }
+        return FromMatC(t);
+      }
+      std::vector<Val> rows;
+      for (int j = 0; j < n; j++) {
+        const Val xyz = Combine(Component(Row(m, 0, n), j),
+                                Component(Row(m, 1, n), j),
+                                Component(Row(m, 2, n), j));
+        rows.push_back(n == 4 ? WithAlpha(xyz, Component(Row(m, 3, n), j)) : xyz);
+      }
+      return MatrixOf(std::move(rows));
+    }
+    if (category == "determinant") {
+      const Val m = input("in");
+      if (ToMatC(m, n, a)) {
+        return Const(DetC(a));
+      }
+      if (n == 3) {
+        return Det3(Row(m, 0, 3), Row(m, 1, 3), Row(m, 2, 3));
+      }
+      /* Along the first row: the 3 x 3 minors of rows 1-3 without column j. */
+      Val det = Const(0.0f);
+      for (int j = 0; j < 4; j++) {
+        Val minor[3];
+        for (int i = 0; i < 3; i++) {
+          const Val row = Row(m, i + 1, 4);
+          Val c[3];
+          for (int k = 0, l = 0; k < 4; k++) {
+            if (k != j) {
+              c[l++] = Component(row, k);
+            }
+          }
+          minor[i] = Combine(c[0], c[1], c[2]);
+        }
+        const Val term = Math("multiply", Component(Row(m, 0, 4), j), Det3(minor[0], minor[1], minor[2]));
+        det = Math(j % 2 ? "subtract" : "add", det, term);
+      }
+      return det;
+    }
+    if (category == "invertmatrix") {
+      if (ToMatC(input("in"), n, a)) {
+        return FromMatC(InverseC(a));
+      }
+      supported = false; /* The inverse of a varying matrix. */
+      return Val();
+    }
+    if (category == "creatematrix") {
+      const bool vector4 = nodeDef->getActiveInput("in1")->getType() == "vector4";
+      std::vector<Val> rows;
+      const char *names[] = {"in1", "in2", "in3", "in4"};
+      for (int i = 0; i < n; i++) {
+        const Val in = input(names[i]);
+        if (n == 3 || vector4) {
+          rows.push_back(Cast(in, RowKind(n)));
+        }
+        else {
+          rows.push_back(WithAlpha(Cast(in, Kind::Vec3), Const(i == 3 ? 1.0f : 0.0f)));
+        }
+      }
+      return MatrixOf(std::move(rows));
+    }
+    if (category == "transformmatrix") {
+      const Val m = input("mat");
+      const std::string inType = nodeDef->getActiveInput("in")->getType();
+      const int msize = size("mat");
+      const Val in = input("in");
+      if (inType == "vector2") {
+        /* (x, y, 1): the third row translates. */
+        return CombineRows(m, 3, in, 2, true);
+      }
+      if (inType == "vector3" && msize == 4) {
+        /* A point (x, y, z, 1), as MaterialX's GLSL (its OSL leaves the translation out). */
+        return Cast(CombineRows(m, 4, in, 3, true), Kind::Vec3);
+      }
+      return CombineRows(m, msize, in, msize, false);
+    }
+    supported = false;
+    return Val();
+  }
+
   Val Mul(const Kind kind, const Val &a, const Val &b)
   {
     return Op(kind, "multiply", "multiply", a, b);
@@ -484,6 +817,14 @@ class Translator {
             Kind::Vec3, fac.kind == Kind::Vec4 ? Cast(fac, Kind::Vec3) : fac, bg4, fg4);
         return WithAlpha(
             rgb, Mix(Kind::Float, Component(fac, 3), Component(bg4, 3), Component(fg4, 3)));
+      }
+      case Kind::Matrix: {
+        const int n = std::max(Size(bg), Size(fg));
+        std::vector<Val> rows;
+        for (int i = 0; i < n; i++) {
+          rows.push_back(Mix(RowKind(n), fac, Row(bg, i, n), Row(fg, i, n)));
+        }
+        return MatrixOf(std::move(rows));
       }
       case Kind::Closure: {
         ShaderNode *node = Create("mix_closure");
@@ -523,6 +864,284 @@ class Translator {
     return Of(Out(node, "Closure"), Kind::Closure);
   }
 
+  static bool IsEmission(const Val &closure)
+  {
+    return closure.out && closure.out->parent->type->name == "emission";
+  }
+
+  /* An EDF scaled by a colour: an Emission node's colour times it (another closure by its average). */
+  Val ScaleEmission(const Val &edf, const Val &color)
+  {
+    if (!IsEmission(edf)) {
+      return Weighted(edf, Average(color));
+    }
+    ShaderNode *old = edf.out->parent;
+    const auto inputOf = [&](const char *name, const Kind kind) {
+      ShaderInput *in = In(old, name);
+      if (in->link) {
+        return Of(in->link, kind);
+      }
+      return kind == Kind::Float ? Const(old->get_float(in->socket_type)) :
+                                   Const(old->get_float3(in->socket_type).x,
+                                         old->get_float3(in->socket_type).y,
+                                         old->get_float3(in->socket_type).z);
+    };
+    ShaderNode *emission = Create("emission");
+    Link(Op(Kind::Vec3, "multiply", "multiply", inputOf("Color", Kind::Vec3), Cast(color, Kind::Vec3)),
+         In(emission, "Color"));
+    Link(inputOf("Strength", Kind::Float), In(emission, "Strength"));
+    return Of(Out(emission, "Emission"), Kind::Closure);
+  }
+
+  /* "Artist Friendly Metallic Fresnel" (Gulbrandsen 2014), as pbrlib's mx_artistic_ior: the complex IOR of a
+   * metal of a reflectivity and an edge colour. */
+  Val ArtisticIor(const Val &reflectivity, const Val &edgeColor, const bool extinction)
+  {
+    const auto channel = [](float r, const float edge, float &n, float &k) {
+      r = std::clamp(r, 0.0f, 0.99f);
+      const float rs = sqrtf(r);
+      const float nMin = (1.0f - r) / (1.0f + r), nMax = (1.0f + rs) / (1.0f - rs);
+      n = nMax + (nMin - nMax) * edge;
+      k = sqrtf(std::max(((n + 1.0f) * (n + 1.0f) * r - (n - 1.0f) * (n - 1.0f)) / (1.0f - r), 0.0f));
+    };
+    if (reflectivity.isConstant() && edgeColor.isConstant()) {
+      float n[3], k[3];
+      for (int i = 0; i < 3; i++) {
+        channel(Get(reflectivity.c, i), Get(edgeColor.c, i), n[i], k[i]);
+      }
+      return extinction ? Const(k[0], k[1], k[2]) : Const(n[0], n[1], n[2]);
+    }
+    Val result[3];
+    for (int i = 0; i < 3; i++) {
+      const Val r = Math("minimum", Math("maximum", Component(reflectivity, i), Const(0.0f)), Const(0.99f));
+      const Val rs = Math("sqrt", r);
+      const Val nMin = Math("divide", Math("subtract", Const(1.0f), r), Math("add", Const(1.0f), r));
+      const Val nMax = Math("divide", Math("add", Const(1.0f), rs), Math("subtract", Const(1.0f), rs));
+      const Val n = Mix(Kind::Float, Component(edgeColor, i), nMax, nMin);
+      if (!extinction) {
+        result[i] = n;
+        continue;
+      }
+      const Val np1 = Math("add", n, Const(1.0f)), nm1 = Math("subtract", n, Const(1.0f));
+      const Val k2 = Math("divide",
+                          Math("subtract", Math("multiply", Math("multiply", np1, np1), r), Math("multiply", nm1, nm1)),
+                          Math("subtract", Const(1.0f), r));
+      result[i] = Math("sqrt", Math("maximum", k2, Const(0.0f)));
+    }
+    return Combine(result[0], result[1], result[2]);
+  }
+
+  static Val WithThroughput(Val closure, const Val &throughput)
+  {
+    closure.throughput = std::make_shared<Val>(throughput);
+    return closure;
+  }
+
+  /* The interior a closure built from a and b carries: theirs, added when both have one. */
+  Val InteriorOf(const Val &a, const Val &b)
+  {
+    if (a.interior && b.interior) {
+      return AddClosures(*a.interior, *b.interior);
+    }
+    return a.interior ? *a.interior : b.interior ? *b.interior : Val();
+  }
+
+  static Val WithInterior(Val closure, const Val &interior)
+  {
+    if (interior.out) {
+      closure.interior = std::make_shared<Val>(interior);
+    }
+    return closure;
+  }
+
+  static Val OpaqueOf(const Val &closure)
+  {
+    return closure.opaque ? *closure.opaque : closure;
+  }
+
+  static Val ThroughputOf(const Val &closure)
+  {
+    return closure.throughput ? *closure.throughput : Const(1.0f);
+  }
+
+  /* |N.V| of a BSDF's normal, at least MaterialX's M_FLOAT_EPS (Geometry's Incoming points to the viewer). */
+  Val NdotV(const Val &normal)
+  {
+    const Val n = normal.kind == Kind::None ? Geometry("Normal") : normal;
+    return Math("maximum",
+                Math("absolute", VMath("dot_product", n, Geometry("Incoming"), Const(0.0f), true)),
+                Const(1e-8f));
+  }
+
+  /* MaterialX's GGX directional albedo fit (its GLSL's mx_ggx_dir_albedo_analytic): A and B of
+   * E = F0 A + F90 B, a rational function of x = N.V and y = the average alpha. With a constant alpha it is a
+   * quadratic in x per term (Cycles folds the constant math). */
+  std::pair<Val, Val> GgxDirAlbedo(const Val &x, const Val &y)
+  {
+    static const float c[9][4] = {{0.1003f, 0.9345f, 1.0f, 1.0f},
+                                  {-0.6303f, -2.323f, -1.765f, 0.2281f},
+                                  {9.748f, 2.229f, 8.263f, 15.94f},
+                                  {-2.038f, -3.748f, 11.53f, -55.83f},
+                                  {29.34f, 1.424f, 28.96f, 13.08f},
+                                  {-8.245f, -0.7684f, -7.507f, 41.26f},
+                                  {-26.44f, 1.436f, -36.11f, 54.9f},
+                                  {19.99f, 0.2913f, 15.86f, 300.2f},
+                                  {-5.448f, 0.6286f, 33.37f, -285.1f}};
+    Val r[4];
+    for (int k = 0; k < 4; k++) {
+      /* r = (c0 + c2 y + c5 y^2) + x (c1 + c3 y + c7 y^2) + x^2 (c4 + c6 y + c8 y^2) */
+      const auto quad = [&](const int a, const int b, const int d) {
+        if (y.isConstant()) {
+          return Const(c[a][k] + c[b][k] * y.c.x + c[d][k] * y.c.x * y.c.x);
+        }
+        return Math("multiply_add", Math("multiply_add", Const(c[d][k]), y, Const(c[b][k])), y, Const(c[a][k]));
+      };
+      const Val a0 = quad(0, 2, 5), a1 = quad(1, 3, 7), a2 = quad(4, 6, 8);
+      r[k] = Math("multiply_add", Math("multiply_add", a2, x, a1), x, a0);
+    }
+    const auto clamp01 = [&](const Val &v) {
+      return Math("minimum", Math("maximum", v, Const(0.0f)), Const(1.0f));
+    };
+    return {clamp01(Math("divide", r[0], r[2])), clamp01(Math("divide", r[1], r[3]))};
+  }
+
+  Val AverageAlpha(const Val &alpha)
+  {
+    return Math("sqrt", Math("multiply", Component(alpha, 0), Component(alpha, 1)));
+  }
+
+  /* MaterialX's dielectric_bsdf: 1 - weight * (F0 A + B) * (1 + F (1 - Ess) / Ess), F the Fresnel at N.V,
+   * Ess = A + B (its energy compensation). */
+  template<typename InputFn> Val DielectricThroughput(const InputFn &input)
+  {
+    const Val ior = input("ior");
+    const Val x = NdotV(input("normal"));
+    const auto [a, b] = GgxDirAlbedo(x, AverageAlpha(input("roughness")));
+    const Val f0r = Math("divide", Math("subtract", ior, Const(1.0f)), Math("add", ior, Const(1.0f)));
+    const Val f0 = Math("multiply", f0r, f0r);
+    ShaderNode *fresnel = Create("fresnel");
+    Link(ior, In(fresnel, "IOR"));
+    LinkGeom(input("normal"), In(fresnel, "Normal"));
+    const Val f = Of(Out(fresnel, "Fac"), Kind::Float);
+    const Val ess = Math("maximum", Math("add", a, b), Const(1e-8f));
+    const Val comp = Math("multiply_add", f, Math("divide", Math("subtract", Const(1.0f), ess), ess), Const(1.0f));
+    const Val albedo = Math("multiply", Math("multiply_add", f0, a, b), comp);
+    return Math("subtract", Const(1.0f), Math("multiply", albedo, input("weight")));
+  }
+
+  /* MaterialX's generalized_schlick_bsdf: 1 - weight * average((color0 A + color90 B) comp), F the generalized
+   * Schlick Fresnel at N.V. */
+  template<typename InputFn> Val SchlickThroughput(const InputFn &input)
+  {
+    const Val x = NdotV(input("normal"));
+    const auto [a, b] = GgxDirAlbedo(x, AverageAlpha(input("roughness")));
+    const Val c0 = input("color0"), c90 = input("color90");
+    const Val s = Math("power", Math("subtract", Const(1.0f), x), input("exponent"));
+    const Val f = Mix(Kind::Vec3, s, c0, c90);
+    const Val ess = Math("maximum", Math("add", a, b), Const(1e-8f));
+    const Val k = Math("divide", Math("subtract", Const(1.0f), ess), ess);
+    const Val comp = Op(Kind::Vec3, "multiply_add", "multiply_add", f, Cast(k, Kind::Vec3), Const(1.0f, 1.0f, 1.0f));
+    const Val albedo = Op(Kind::Vec3,
+                          "multiply",
+                          "multiply",
+                          Op(Kind::Vec3, "add", "add", Mul(Kind::Vec3, c0, Cast(a, Kind::Vec3)), Mul(Kind::Vec3, c90, Cast(b, Kind::Vec3))),
+                          comp);
+    return Math("subtract", Const(1.0f), Math("multiply", Average(albedo), input("weight")));
+  }
+
+  /* MaterialX's sheen_bsdf: 1 - weight * its directional albedo (Conty-Kulla's rational fit or Zeltner's). */
+  /* Directional albedo of MaterialX's sheen at x = N.V: Zeltner's Gaussian fit (mx_zeltner_sheen_dir_albedo,
+   * Cycles' own sheen) or Conty-Kulla's rational fit (mx_imageworks_sheen_dir_albedo_analytic), clamped to [0, 1]. */
+  Val SheenAlbedo(const Val &x, const Val &roughness, const bool zeltner)
+  {
+    Val albedo;
+    if (zeltner) {
+      const Val y = Math("minimum", Math("maximum", roughness, Const(0.01f)), Const(1.0f));
+      const auto poly = [&](std::initializer_list<float> coefficients) {
+        /* Horner in y, highest power first. */
+        Val v = Const(0.0f);
+        for (const float coefficient : coefficients) {
+          v = Math("multiply_add", v, y, Const(coefficient));
+        }
+        return v;
+      };
+      /* s, m, o of the Gaussian fit. */
+      const Val s = Math("divide",
+                         Math("multiply", y, poly({1.58491f, 0.0206607f})),
+                         poly({1.0f, 1.32227f, 0.0379424f}));
+      const Val m = Math("divide",
+                         Math("multiply", y, poly({-0.95943f, 0.0f, 1.7932f, -1.14885f, -0.193854f})),
+                         Math("add", y, Const(0.046391f)));
+      const Val o = Math("divide",
+                         Math("multiply", y, poly({0.119681f, -0.0207818f, 0.000654023f})),
+                         poly({1.0f, -1.92021f, 1.26264f}));
+      const Val z = Math("divide", Math("subtract", x, m), s);
+      const Val gauss = Math("divide",
+                             Math("exponent", Math("multiply", Math("multiply", z, z), Const(-0.5f))),
+                             Math("multiply", s, Const(sqrtf(2.0f * M_PI_F))));
+      albedo = Math("add", gauss, o);
+    }
+    else {
+      const Val &y = roughness;
+      const auto r = [&](const float k0, const float kx, const float ky, const float kxy, const float kxx,
+                         const float kyy) {
+        return Math("add",
+                    Math("add",
+                         Math("multiply_add", Math("multiply_add", Const(kxx), x, Const(kx)), x, Const(k0)),
+                         Math("multiply", Math("multiply_add", Const(kyy), y, Const(ky)), y)),
+                    Math("multiply", Const(kxy), Math("multiply", x, y)));
+      };
+      albedo = Math("divide",
+                    r(13.67300f, -68.78018f, 799.08825f, -905.00061f, 60.28956f, 1086.96473f),
+                    r(1.0f, 61.57746f, 442.78211f, 2597.49308f, 121.81241f, 3045.55075f));
+    }
+    return Math("minimum", Math("maximum", albedo, Const(0.0f)), Const(1.0f));
+  }
+
+  /* MaterialX's sheen_bsdf: 1 - weight * its directional albedo. */
+  template<typename InputFn> Val SheenThroughput(const InputFn &input)
+  {
+    const Val albedo = SheenAlbedo(NdotV(input("normal")), input("roughness"), input("mode").str == "zeltner");
+    return Math("subtract", Const(1.0f), Math("multiply", albedo, input("weight")));
+  }
+
+  /* MaterialX's default sheen, Conty-Kulla's (Imageworks', Karma's, Storm's), on Cycles' sheen, Zeltner's: Zeltner's
+   * fades out at low roughness where Conty-Kulla's keeps 10-20 % of the light (7x darker than Karma at roughness
+   * 0.3). Zeltner's roughness with the same average albedo (fitted to the two albedo fits: 0.30 + 0.43 r^0.33), and
+   * the colour scaled per shading point by the ratio of their directional albedos (0.4-1.7 over the range), so
+   * that each view reflects Conty-Kulla's energy. */
+  struct Sheen {
+    Val roughness;
+    Val scale;
+  };
+
+  Sheen ContyKullaOnZeltner(const Val &x, const Val &roughness)
+  {
+    Sheen sheen;
+    if (roughness.isConstant()) {
+      sheen.roughness = Const(0.30107f + 0.42938f * powf(std::max(roughness.c.x, 0.0f), 0.33f));
+    }
+    else {
+      sheen.roughness = Math("multiply_add",
+                             Math("power", Math("maximum", roughness, Const(0.0f)), Const(0.33f)),
+                             Const(0.42938f),
+                             Const(0.30107f));
+    }
+    sheen.scale = Math("minimum",
+                       Math("divide",
+                            SheenAlbedo(x, roughness, false),
+                            Math("maximum", SheenAlbedo(x, sheen.roughness, true), Const(1e-4f))),
+                       Const(4.0f));
+    return sheen;
+  }
+
+  /* MaterialX 1.39's thin film on a BSDF (nanometres, as Cycles'). */
+  template<typename InputFn> void LinkThinFilm(ShaderNode *bsdf, const InputFn &input)
+  {
+    Link(input("thinfilm_thickness"), In(bsdf, "Thin Film Thickness"));
+    Link(input("thinfilm_ior"), In(bsdf, "Thin Film IOR"));
+  }
+
   Val Average(const Val &v)
   {
     if (v.kind != Kind::Vec3 && v.kind != Kind::Vec4) {
@@ -535,9 +1154,70 @@ class Translator {
   }
 
   /* MaterialX microfacet roughness is alpha (squared roughness), Cycles uses roughness. */
+  /* A Cycles microfacet BSDF's roughness for MaterialX's (alpha along the tangent, alpha along the bitangent):
+   * Cycles squares its roughness into the geometric mean of the two alphas and spreads them with its anisotropy,
+   * the glossy BSDFs' (Metallic) as alpha / (1 + an), alpha * (1 + an) for an < 0 (1 - an, 1 / (1 - an) above),
+   * the Principled BSDF's as alpha / aspect, alpha * aspect with aspect = sqrt(1 - 0.9 an) (0 <= an <= 1; an
+   * alpha_y above alpha_x turns the tangent by a quarter turn). Both invert exactly, but for the Principled
+   * BSDF's aspects below sqrt(0.1). */
+  struct Microfacet {
+    Val roughness;
+    Val anisotropy;
+    Val rotation;
+    bool anisotropic = false;
+  };
+
+  Microfacet MicrofacetOf(const Val &alpha, const bool principled)
+  {
+    Microfacet m;
+    const Val ax = Component(alpha, 0), ay = Component(alpha, 1);
+    if (ax.isConstant() && ay.isConstant()) {
+      const float x = std::max(ax.c.x, 0.0f), y = std::max(ay.c.x, 0.0f);
+      m.roughness = Const(sqrtf(sqrtf(x * y)));
+      m.anisotropic = x != y;
+      const float ratio = std::min(x, y) / std::max(std::max(x, y), 1e-8f);
+      m.anisotropy = principled ? Const(std::min((1.0f - ratio) / 0.9f, 1.0f)) :
+                                  Const((sqrtf(ratio) - 1.0f) * (x > y ? 1.0f : -1.0f));
+      m.rotation = Const(principled && y > x ? 0.25f : 0.0f);
+      return m;
+    }
+    m.anisotropic = true;
+    m.roughness = Math("sqrt", Math("sqrt", Math("multiply", ax, ay)));
+    const Val ratio = Math("divide",
+                           Math("minimum", ax, ay),
+                           Math("maximum", Math("maximum", ax, ay), Const(1e-8f)));
+    if (principled) {
+      m.anisotropy = Math("minimum",
+                          Math("divide", Math("subtract", Const(1.0f), ratio), Const(0.9f)),
+                          Const(1.0f));
+      m.rotation = Math("multiply", Math("greater_than", ay, ax), Const(0.25f));
+    }
+    else {
+      m.anisotropy = Math("multiply",
+                          Math("subtract", Math("sqrt", ratio), Const(1.0f)),
+                          Math("sign", Math("subtract", ax, ay)));
+      m.rotation = Const(0.0f);
+    }
+    return m;
+  }
+
+  /* Roughness, anisotropy and (where it is anisotropic) the tangent of a Cycles microfacet BSDF. */
+  void LinkMicrofacet(ShaderNode *bsdf, const Val &alpha, const Val &tangent, const bool principled)
+  {
+    const Microfacet m = MicrofacetOf(alpha, principled);
+    Link(m.roughness, In(bsdf, "Roughness"));
+    if (!m.anisotropic) {
+      return;
+    }
+    Link(m.anisotropy, In(bsdf, principled ? "Anisotropic" : "Anisotropy"));
+    Link(m.rotation, In(bsdf, principled ? "Anisotropic Rotation" : "Rotation"));
+    Link(tangent, In(bsdf, "Tangent"));
+  }
+
+  /* An isotropic Cycles roughness for MaterialX's alphas (glass: no anisotropy in Cycles). */
   Val RoughnessFromAlpha(const Val &alpha)
   {
-    return Math("sqrt", Component(alpha, 0));
+    return MicrofacetOf(alpha, false).roughness;
   }
 
   Val TexCoord()
@@ -589,14 +1269,25 @@ class Translator {
         v = Transform(v, "normal", "world", "object");
       }
     }
-    else if (prop == "tangent") {
-      v = Geometry("Tangent");
+    else if (prop == "tangent" || prop == "bitangent") {
+      /* MaterialX's tangent follows the texture coordinates (MaterialX's dPdu, Karma's); Cycles' geometry Tangent
+       * is radial around Z (Blender's default for anisotropic BSDFs). */
+      ShaderNode *tangent = Create("tangent");
+      SetEnum(tangent, "direction_type", "uv_map");
+      v = Of(Out(tangent, "Tangent"), Kind::Vec3);
+      if (prop == "bitangent") {
+        v = VMath("cross_product", Geometry("Normal"), v);
+      }
       if (object) {
         v = Transform(v, "vector", "world", "object");
       }
     }
-    else if (prop == "bitangent") {
-      v = VMath("cross_product", Geometry("Normal"), Geometry("Tangent"));
+    else if (prop == "viewdirection") {
+      /* From the eye to the surface (nprlib's Vworld, facingratio's default). */
+      v = Scale(Geometry("Incoming"), Const(-1.0f));
+      if (object) {
+        v = Transform(v, "vector", "world", "object");
+      }
     }
     else {
       ShaderNode *node = Create("attribute");
@@ -654,6 +1345,26 @@ class Translator {
     else if (value->isA<mx::Vector4>()) {
       const mx::Vector4 c = value->asA<mx::Vector4>();
       v.c = make_float4(c[0], c[1], c[2], c[3]);
+    }
+    else if (value->isA<mx::Matrix33>()) {
+      const mx::Matrix33 m = value->asA<mx::Matrix33>();
+      MatC c{3, {}};
+      for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+          c.m[i][j] = m[i][j];
+        }
+      }
+      return FromMatC(c);
+    }
+    else if (value->isA<mx::Matrix44>()) {
+      const mx::Matrix44 m = value->asA<mx::Matrix44>();
+      MatC c{4, {}};
+      for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+          c.m[i][j] = m[i][j];
+        }
+      }
+      return FromMatC(c);
     }
     return v;
   }
@@ -787,7 +1498,26 @@ class Translator {
       zero.kind = kind;
       return zero;
     }
-    return Cast(v, kind);
+    v = Cast(v, kind);
+    return outType == "vector2" ? Vector2(category, v) : v;
+  }
+
+  /* A vector2 is a Cycles vector with Z = 0, which Cycles' math does not keep: a float input of a vector2 node is
+   * broadcast to Z too (uv * 2 - 1 gave Z = -1), and functions that are not 0 at 0 (cos, exp, invert...) make it
+   * nonzero; dot products, lengths and conversions to vector3 then count it (tiledcircles rendered black). */
+  Val Vector2(const std::string &category, Val v)
+  {
+    if (v.isConstant()) {
+      v.c.z = 0.0f;
+      return v;
+    }
+    /* Nodes whose Z is 0 already (2D primvars are stored with Z = 0; rotate2d turns about Z). */
+    static const std::set<std::string> keepZ = {
+        "texcoord", "combine2", "geompropvalue", "geompropvalueuniform", "UsdPrimvarReader", "rotate2d"};
+    if (keepZ.count(category) || v.kind != Kind::Vec3) {
+      return v;
+    }
+    return Op(Kind::Vec3, "multiply", "multiply", v, Const(1.0f, 1.0f, 0.0f));
   }
 
   template<typename InputFn>
@@ -802,6 +1532,17 @@ class Translator {
     /* Closures. */
     if (kind == Kind::Closure) {
       return Closure(category, input, supported);
+    }
+    /* Matrices, and the nodes that take one. */
+    if (kind == Kind::Matrix || category == "transformmatrix" || category == "determinant") {
+      if (category == "ifgreater" || category == "ifgreatereq" || category == "ifequal" ||
+          category == "constant" || category == "dot")
+      {
+        /* The conditional and organization nodes below handle matrices through Mix. */
+      }
+      else {
+        return MatrixNode(category, node, input, supported);
+      }
     }
 
     /* Math. */
@@ -879,17 +1620,28 @@ class Translator {
       }
       return rgb;
     }
+    /* Cycles' vector math is 3D: the fourth component of a vector4 is added on its own. */
     if (category == "dotproduct") {
-      return VMath("dot_product", input("in1"), input("in2"), Const(0.0f), true);
+      return Dot(input("in1"), input("in2"));
     }
     if (category == "crossproduct") {
       return VMath("cross_product", input("in1"), input("in2"));
     }
     if (category == "normalize") {
-      return VMath("normalize", input("in"));
+      const Val in = input("in");
+      if (in.kind != Kind::Vec4) {
+        return VMath("normalize", in);
+      }
+      /* MaterialX's normalize: in / length(in), 0 for a zero vector. */
+      const Val length = Math("sqrt", Dot(in, in));
+      const Val inverse = Math(
+          "divide", Math("greater_than", length, Const(0.0f)), Math("maximum", length, Const(1e-30f)));
+      return Op(Kind::Vec4, "multiply", "multiply", in, Cast(inverse, Kind::Vec4));
     }
     if (category == "magnitude") {
-      return VMath("length", input("in"), Const(0.0f), Const(0.0f), true);
+      const Val in = input("in");
+      return in.kind == Kind::Vec4 ? Math("sqrt", Dot(in, in)) :
+                                     VMath("length", in, Const(0.0f), Const(0.0f), true);
     }
     if (category == "dot") {
       return input("in");
@@ -985,6 +1737,15 @@ class Translator {
       SetString(attribute,
                 "attribute",
                 category == "geomcolor" ? std::string("displayColor") : input("geomprop").str);
+      /* A primvar the geometry does not have gives the node's default (UsdPrimvarReader's fallback: MaterialX
+       * defines it as a geompropvalue), as MaterialX's OSL and Karma do; Cycles' Attribute node gave 0. */
+      const Val fallback = category == "geomcolor" ? Val() : input("default");
+      if (fallback.kind != Kind::None && fallback.kind != Kind::String) {
+        Link(Cast(fallback, Kind::Vec3), In(attribute, "Missing"));
+        if (fallback.kind == Kind::Vec4) {
+          Link(Component(fallback, 3), In(attribute, "Missing Alpha"));
+        }
+      }
       if (kind == Kind::Float) {
         return Of(Out(attribute, "Fac"), Kind::Float);
       }
@@ -1002,17 +1763,50 @@ class Translator {
       return Of(Out(time, category == "time" ? "Seconds" : "Frame"), Kind::Float);
     }
     if (category == "viewdirection") {
-      return Scale(Geometry("Incoming"), Const(-1.0f));
+      return GeomProp(category, input("space").str, kind);
     }
 
     /* Textures. */
     if (category == "image" || category == "hextiledimage") {
-      if (category == "hextiledimage") {
-        Warn("hex tiled image is rendered as a plain image");
+      return Image(input, kind, outType, category == "hextiledimage");
+    }
+    if (category == "hextilednormalmap") {
+      /* A plain tangent space normal map of the image: hex tiling (random rotations, scales and offsets per
+       * tile, blended) has no Cycles node. */
+      Warn("hex tiled normal map is rendered as a plain normal map");
+      Val color = Image(input, Kind::Vec3, "vector3");
+      const Val flip = input("flip_g");
+      if (!(flip.isConstant() && flip.c.x == 0.0f)) {
+        const Val g = Component(color, 1);
+        color = Combine(Component(color, 0),
+                        Mix(Kind::Float, flip, g, Math("subtract", Const(1.0f), g)),
+                        Component(color, 2));
       }
-      return Image(input, kind, outType);
+      ShaderNode *normalMap = Create("normal_map");
+      SetEnum(normalMap, "space", "tangent");
+      Link(input("strength"), In(normalMap, "Strength"));
+      Link(color, In(normalMap, "Color"));
+      return Of(Out(normalMap, "Normal"), Kind::Vec3);
     }
     if (category == "normalmap") {
+      const Val in = input("in");
+      if (in.bumpNode) {
+        /* heighttonormal into normalmap (MaterialX's bump): Cycles' Bump node does both. Decoding its world space
+         * normal as a tangent space color turned bumped surfaces nearly black. */
+        ShaderInput *distance = In(in.bumpNode, "Distance");
+        if (distance->link) {
+          _graph->disconnect(distance);
+        }
+        Link(Math("multiply", *in.bumpScale, Component(input("scale"), 0)), distance);
+        const Val normal = input("normal");
+        if (!normal.geomDefault) {
+          Link(Cast(normal, Kind::Vec3), In(in.bumpNode, "Normal"));
+        }
+        Val v = in;
+        v.bumpNode = nullptr;
+        v.bumpScale.reset();
+        return v;
+      }
       ShaderNode *normalMap = Create("normal_map");
       SetEnum(normalMap, "space", "tangent");
       Link(Component(input("scale"), 0), In(normalMap, "Strength"));
@@ -1022,56 +1816,68 @@ class Translator {
     if (category == "heighttonormal") {
       ShaderNode *bump = Create("bump");
       Link(Cast(input("in"), Kind::Float), In(bump, "Height"));
-      Link(Cast(input("scale"), Kind::Float), In(bump, "Distance"));
-      return Of(Out(bump, "Normal"), Kind::Vec3);
-    }
-    if (category == "noise2d" || category == "noise3d" || category == "fractal3d" ||
-        category == "fractal2d")
-    {
-      const bool is2d = category == "noise2d" || category == "fractal2d";
-      ShaderNode *noise = Create("noise_texture");
-      SetEnum(noise, "dimensions", is2d ? "2D" : "3D");
-      SetEnum(noise, "type", "fBM");
-      SetBool(noise, "use_normalize", false); /* Signed noise, like MaterialX. */
-      Link(input(is2d ? "texcoord" : "position"), In(noise, "Vector"));
-      Link(Const(1.0f), In(noise, "Scale"));
-      if (category.rfind("fractal", 0) == 0) {
-        Link(Math("subtract", input("octaves"), Const(1.0f)), In(noise, "Detail"));
-        Link(input("lacunarity"), In(noise, "Lacunarity"));
-        Link(input("diminish"), In(noise, "Roughness"));
-      }
-      else {
-        Link(Const(0.0f), In(noise, "Detail"));
-      }
-      const Val noiseValue = kind == Kind::Float ? Of(Out(noise, "Fac"), Kind::Float) :
-                                                   Of(Out(noise, "Color"), Kind::Vec3);
-      Val v = Mul(kind == Kind::Float ? Kind::Float : Kind::Vec3, noiseValue, input("amplitude"));
-      if (NodeDef(node)->getActiveInput("pivot")) {
-        v = Op(v.kind, "add", "add", v, input("pivot"));
-      }
+      /* Its Distance waits for the normalmap it normally feeds (Val::bumpNode); alone it is its own scale. */
+      const Val scale = Cast(input("scale"), Kind::Float);
+      Link(scale, In(bump, "Distance"));
+      Val v = Of(Out(bump, "Normal"), Kind::Vec3);
+      v.bumpNode = bump;
+      v.bumpScale = std::make_shared<Val>(scale);
       return v;
     }
-    if (category == "cellnoise2d" || category == "cellnoise3d") {
-      const bool is2d = category == "cellnoise2d";
-      ShaderNode *noise = Create("white_noise_texture");
-      SetEnum(noise, "dimensions", is2d ? "2D" : "3D");
-      Link(VMath("floor", input(is2d ? "texcoord" : "position")), In(noise, "Vector"));
-      return kind == Kind::Float ? Of(Out(noise, "Value"), Kind::Float) :
-                                   Of(Out(noise, "Color"), Kind::Vec3);
-    }
-    if (category == "worleynoise2d" || category == "worleynoise3d") {
-      const bool is2d = category == "worleynoise2d";
-      ShaderNode *voronoi = Create("voronoi_texture");
-      SetEnum(voronoi, "dimensions", is2d ? "2D" : "3D");
-      SetEnum(voronoi, "feature", "f1");
-      Link(input(is2d ? "texcoord" : "position"), In(voronoi, "Vector"));
-      Link(Const(1.0f), In(voronoi, "Scale"));
-      Link(input("jitter"), In(voronoi, "Randomness"));
-      const bool solid = int(input("style").c.x) == 1;
-      if (solid) {
-        return Of(Out(voronoi, "Color"), Kind::Vec3);
+    /* MaterialX's noise: our Cycles' mx_noise_texture (upstream's pull request #158054, ADR 0083), MaterialX's own
+     * hash, gradients and normalization; amplitude and pivot applied as MaterialX's code does. The fourth channel of
+     * vector4 / color4 noise is the same noise at MaterialX's offset position (its GLSL). */
+    const bool perlin = category == "noise2d" || category == "noise3d";
+    const bool fractal = category == "fractal2d" || category == "fractal3d";
+    const bool cell = category == "cellnoise2d" || category == "cellnoise3d";
+    const bool worley = category == "worleynoise2d" || category == "worleynoise3d";
+    if (perlin || fractal || cell || worley) {
+      const bool is2d = category.find("2d") != std::string::npos;
+      const Val position = input(is2d ? "texcoord" : "position");
+      const auto noiseNode = [&](const Val &p) {
+        ShaderNode *noise = Create("mx_noise_texture");
+        SetInt(noise, "dimensions", is2d ? 2 : 3);
+        SetInt(noise, "noise_type", perlin ? 0 : fractal ? 1 : cell ? 2 : 3);
+        Link(p, In(noise, "Vector"));
+        Link(Const(1.0f), In(noise, "Amplitude"));
+        Link(Const(0.0f), In(noise, "Pivot"));
+        if (fractal) {
+          Link(input("octaves"), In(noise, "Octaves"));
+          Link(input("lacunarity"), In(noise, "Lacunarity"));
+          Link(input("diminish"), In(noise, "Diminish"));
+        }
+        if (worley) {
+          Link(input("jitter"), In(noise, "Jitter"));
+          Link(input("style"), In(noise, "Style"));
+        }
+        return noise;
+      };
+      ShaderNode *noise = noiseNode(position);
+      Val v;
+      const Val offset = fractal ? (is2d ? Const(19.0f, 193.0f, 0.0f) : Const(19.0f, 193.0f, 17.0f)) :
+                                   (is2d ? Const(19.0f, 73.0f, 0.0f) : Const(19.0f, 73.0f, 29.0f));
+      if (kind == Kind::Float) {
+        v = Of(Out(noise, "Value"), Kind::Float);
       }
-      return Of(Out(voronoi, "Distance"), Kind::Float);
+      else if (fractal && outType == "vector2") {
+        /* MaterialX's vector2 fractal is two scalar fractals, the second at the offset position. */
+        v = Combine(Of(Out(noise, "Value"), Kind::Float),
+                    Of(Out(noiseNode(VMath("add", position, offset)), "Value"), Kind::Float),
+                    Const(0.0f));
+      }
+      else {
+        v = Of(Out(noise, "Color"), Kind::Vec3);
+        if (kind == Kind::Vec4) {
+          v = WithAlpha(v, Of(Out(noiseNode(VMath("add", position, offset)), "Value"), Kind::Float));
+        }
+      }
+      if (perlin || fractal) {
+        v = Mul(v.kind, v, input("amplitude"));
+      }
+      if (perlin) {
+        v = Op(v.kind, "add", "add", v, Cast(input("pivot"), v.kind));
+      }
+      return v;
     }
     if (category == "ramplr" || category == "ramptb" || category == "splitlr" ||
         category == "splittb")
@@ -1086,7 +1892,9 @@ class Translator {
       else {
         fac = Math("greater_than", coord, input("center"));
       }
-      return vertical ? Mix(kind, fac, input("valueb"), input("valuet")) :
+      /* MaterialX's top value is at v = 0 (genosl: mix(valuet, valueb, v)), although its v = 0 is the bottom of
+       * an image. */
+      return vertical ? Mix(kind, fac, input("valuet"), input("valueb")) :
                         Mix(kind, fac, input("valuel"), input("valuer"));
     }
 
@@ -1267,19 +2075,33 @@ class Translator {
     }
 
     /* Physics. */
+    if (category == "artistic_ior") {
+      return ArtisticIor(input("reflectivity"), input("edge_color"), output == "extinction");
+    }
     if (category == "blackbody") {
       ShaderNode *blackbody = Create("blackbody");
       Link(input("temperature"), In(blackbody, "Temperature"));
       return Of(Out(blackbody, "Color"), Kind::Vec3);
     }
+    /* pbrlib's genosl: alpha = clamp(r^2, eps, 1), alpha / aspect (at most 1) and alpha * aspect with aspect =
+     * sqrt(1 - clamp(a, 0, 0.98)) for a > 0; roughness_dual squares both, Y < 0 meaning X. */
     if (category == "roughness_anisotropy") {
-      const Val roughness = input("roughness");
-      const Val alpha = Math("multiply", roughness, roughness);
-      return Combine(alpha, alpha, Const(0.0f));
+      const Val r = input("roughness"), a = input("anisotropy");
+      const Val alpha = Math("minimum", Math("maximum", Math("multiply", r, r), Const(1e-8f)), Const(1.0f));
+      const Val clamped = Math("minimum", Math("maximum", a, Const(0.0f)), Const(0.98f));
+      const Val aspect = Math("sqrt", Math("subtract", Const(1.0f), clamped));
+      return Combine(Math("minimum", Math("divide", alpha, aspect), Const(1.0f)),
+                     Math("multiply", alpha, aspect),
+                     Const(0.0f));
     }
     if (category == "roughness_dual") {
-      const Val roughness = input("roughness");
-      return Op(Kind::Vec3, "multiply", "multiply", roughness, roughness);
+      const Val r = input("roughness");
+      const auto square = [&](const Val &x) {
+        return Math("minimum", Math("maximum", Math("multiply", x, x), Const(1e-8f)), Const(1.0f));
+      };
+      const Val x = square(Component(r, 0));
+      const Val y = Mix(Kind::Float, Math("less_than", Component(r, 1), Const(0.0f)), square(Component(r, 1)), x);
+      return Combine(x, y, Const(0.0f));
     }
 
     (void)output;
@@ -1352,10 +2174,29 @@ class Translator {
   }
 
   template<typename InputFn>
-  Val Image(const InputFn &input, const Kind kind, const std::string &outType)
+  Val Image(const InputFn &input, const Kind kind, const std::string &outType, const bool hexTiled = false)
   {
     const Val file = input("file");
-    ShaderNode *image = Create("image_texture");
+    /* Hex tiling: our Cycles' mx_hextiled_image_texture (upstream's pull request #158054, ADR 0083). */
+    ShaderNode *image = Create(hexTiled ? "mx_hextiled_image_texture" : "image_texture");
+    if (hexTiled) {
+      for (const auto &[from, to] : {std::pair{"tiling", "Tiling"},
+                                     std::pair{"rotation", "Rotation"},
+                                     std::pair{"rotationrange", "Rotation Range"},
+                                     std::pair{"scale", "Scale"},
+                                     std::pair{"scalerange", "Scale Range"},
+                                     std::pair{"offset", "Offset"},
+                                     std::pair{"offsetrange", "Offset Range"},
+                                     std::pair{"falloff", "Falloff"},
+                                     std::pair{"falloffcontrast", "Falloff Contrast"},
+                                     std::pair{"lumacoeffs", "Luma Coeffs"}})
+      {
+        const Val v = input(from);
+        if (v.kind != Kind::None) {
+          Link(v, In(image, to));
+        }
+      }
+    }
     SetString(image, "filename", file.str);
     /* MaterialX only color manages color images. Without a color space, detect it from the file
      * like Karma does (8 bit images are sRGB). */
@@ -1378,7 +2219,13 @@ class Translator {
             filter == "closest" ? "closest" :
             filter == "cubic"   ? "cubic" :
                                   "linear");
-    Link(input("texcoord"), In(image, "Vector"));
+    /* Hex tiled normal maps (a plain image) scale their texture coordinates by their tiling; the hex tiled image
+     * node does it itself. */
+    const Val tiling = input("tiling");
+    Link(hexTiled || tiling.kind == Kind::None ?
+             input("texcoord") :
+             Op(Kind::Vec3, "multiply", "multiply", input("texcoord"), tiling),
+         In(image, "Vector"));
     const Val color = Of(Out(image, "Color"), Kind::Vec3);
     switch (kind) {
       case Kind::Float:
@@ -1393,38 +2240,52 @@ class Translator {
   template<typename InputFn>
   Val Closure(const std::string &category, const InputFn &input, bool &supported)
   {
+    /* Opaque BSDFs let nothing through to a base below them (throughput 0). */
     if (category == "oren_nayar_diffuse_bsdf" || category == "burley_diffuse_bsdf") {
       ShaderNode *bsdf = Create("diffuse_bsdf");
       Link(Mul(Kind::Vec3, input("color"), input("weight")), In(bsdf, "Color"));
       Link(input("roughness"), In(bsdf, "Roughness"));
       LinkGeom(input("normal"), In(bsdf, "Normal"));
-      return Of(Out(bsdf, "BSDF"), Kind::Closure);
+      return WithThroughput(Of(Out(bsdf, "BSDF"), Kind::Closure), Const(0.0f));
     }
     if (category == "translucent_bsdf") {
       ShaderNode *bsdf = Create("translucent_bsdf");
       Link(Mul(Kind::Vec3, input("color"), input("weight")), In(bsdf, "Color"));
       LinkGeom(input("normal"), In(bsdf, "Normal"));
-      return Of(Out(bsdf, "BSDF"), Kind::Closure);
+      return WithThroughput(Of(Out(bsdf, "BSDF"), Kind::Closure), Const(0.0f));
     }
     if (category == "dielectric_bsdf") {
       const std::string mode = input("scatter_mode").str;
-      if (mode == "R") {
-        /* Fresnel weighted reflection: a Principled BSDF without diffuse. */
+      const Val throughput = DielectricThroughput(input);
+      /* Fresnel weighted reflection: a Principled BSDF without diffuse. */
+      const auto reflection = [&]() {
         ShaderNode *bsdf = Create("principled_bsdf");
         Link(Const(0.0f, 0.0f, 0.0f), In(bsdf, "Base Color"));
         Link(input("tint"), In(bsdf, "Specular Tint"));
         Link(input("ior"), In(bsdf, "IOR"));
-        Link(RoughnessFromAlpha(input("roughness")), In(bsdf, "Roughness"));
+        LinkMicrofacet(bsdf, input("roughness"), input("tangent"), true);
         LinkGeom(input("normal"), In(bsdf, "Normal"));
-        LinkGeom(input("tangent"), In(bsdf, "Tangent"));
-        return Weighted(Of(Out(bsdf, "BSDF"), Kind::Closure), input("weight"));
+        LinkThinFilm(bsdf, input);
+        return WithThroughput(Weighted(Of(Out(bsdf, "BSDF"), Kind::Closure), input("weight")), throughput);
+      };
+      if (mode == "R") {
+        return reflection();
       }
-      ShaderNode *bsdf = Create("glass_bsdf");
+      /* Transmission only (T): Cycles' Refraction BSDF, the reflection being another layer's (Lama's dielectric
+       * is a reflection over a transmission over its interior). Both (RT): its Glass BSDF. */
+      ShaderNode *bsdf = Create(mode == "T" ? "refraction_bsdf" : "glass_bsdf");
       Link(Mul(Kind::Vec3, input("tint"), input("weight")), In(bsdf, "Color"));
       Link(input("ior"), In(bsdf, "IOR"));
       Link(RoughnessFromAlpha(input("roughness")), In(bsdf, "Roughness"));
       LinkGeom(input("normal"), In(bsdf, "Normal"));
-      return Of(Out(bsdf, "BSDF"), Kind::Closure);
+      if (mode != "T") {
+        LinkThinFilm(bsdf, input);
+      }
+      Val v = WithThroughput(Of(Out(bsdf, "BSDF"), Kind::Closure), throughput);
+      Val none;
+      none.kind = Kind::Closure;
+      v.opaque = std::make_shared<Val>(mode == "T" ? WithThroughput(none, throughput) : reflection());
+      return v;
     }
     if (category == "conductor_bsdf" || category == "generalized_schlick_bsdf") {
       ShaderNode *bsdf = Create("metallic_bsdf");
@@ -1438,18 +2299,27 @@ class Translator {
         Link(input("color0"), In(bsdf, "Base Color"));
         Link(input("color90"), In(bsdf, "Edge Tint"));
       }
-      Link(RoughnessFromAlpha(input("roughness")), In(bsdf, "Roughness"));
+      LinkMicrofacet(bsdf, input("roughness"), input("tangent"), false);
       LinkGeom(input("normal"), In(bsdf, "Normal"));
-      LinkGeom(input("tangent"), In(bsdf, "Tangent"));
-      return Weighted(Of(Out(bsdf, "BSDF"), Kind::Closure), input("weight"));
+      LinkThinFilm(bsdf, input);
+      const Val closure = Weighted(Of(Out(bsdf, "BSDF"), Kind::Closure), input("weight"));
+      return WithThroughput(closure, category == "conductor_bsdf" ? Const(0.0f) : SchlickThroughput(input));
     }
     if (category == "sheen_bsdf") {
       ShaderNode *bsdf = Create("sheen_bsdf");
       SetEnum(bsdf, "distribution", "microfiber");
-      Link(Mul(Kind::Vec3, input("color"), input("weight")), In(bsdf, "Color"));
-      Link(input("roughness"), In(bsdf, "Roughness"));
+      Val color = Mul(Kind::Vec3, input("color"), input("weight"));
+      if (input("mode").str == "zeltner") {
+        Link(input("roughness"), In(bsdf, "Roughness"));
+      }
+      else {
+        const Sheen sheen = ContyKullaOnZeltner(NdotV(input("normal")), input("roughness"));
+        Link(sheen.roughness, In(bsdf, "Roughness"));
+        color = Op(Kind::Vec3, "multiply", "multiply", color, Cast(sheen.scale, Kind::Vec3));
+      }
+      Link(color, In(bsdf, "Color"));
       LinkGeom(input("normal"), In(bsdf, "Normal"));
-      return Of(Out(bsdf, "BSDF"), Kind::Closure);
+      return WithThroughput(Of(Out(bsdf, "BSDF"), Kind::Closure), SheenThroughput(input));
     }
     if (category == "subsurface_bsdf") {
       ShaderNode *bssrdf = Create("subsurface_scattering");
@@ -1459,7 +2329,7 @@ class Translator {
       Link(Const(1.0f), In(bssrdf, "Scale"));
       Link(input("anisotropy"), In(bssrdf, "Anisotropy"));
       LinkGeom(input("normal"), In(bssrdf, "Normal"));
-      return Of(Out(bssrdf, "BSSRDF"), Kind::Closure);
+      return WithThroughput(Of(Out(bssrdf, "BSSRDF"), Kind::Closure), Const(0.0f));
     }
     if (category == "chiang_hair_bsdf") {
       ShaderNode *bsdf = Create("principled_hair_bsdf");
@@ -1493,7 +2363,55 @@ class Translator {
         white &= t.isConstant() && t.c.x == 1.0f && t.c.y == 1.0f && t.c.z == 1.0f;
         tint = Math("multiply_add", Average(t), Const(1.0f / 3.0f), tint);
       }
-      return white ? closure : Weighted(closure, tint);
+      return WithThroughput(white ? closure : Weighted(closure, tint), Const(0.0f));
+    }
+    if (category == "dot") {
+      return input("in"); /* A shader passed through. */
+    }
+    /* EDFs: Cycles' emission is uniform; their angular factors are computed per shading point from the view
+     * direction (Geometry's Incoming points to the viewer), as MaterialX's OSL does. */
+    if (category == "generalized_schlick_edf") {
+      /* base * mix(color0, color90, (1 - |N.V|)^exponent) */
+      const Val cosTheta = Math("absolute", VMath("dot_product", Geometry("Normal"), Geometry("Incoming"), Const(0.0f), true));
+      const Val x = Math("power",
+                         Math("minimum", Math("maximum", Math("subtract", Const(1.0f), cosTheta), Const(0.0f)), Const(1.0f)),
+                         input("exponent"));
+      return ScaleEmission(input("base"), Mix(Kind::Vec3, x, input("color0"), input("color90")));
+    }
+    if (category == "conical_edf") {
+      /* MaterialX's OSL and GLSL have none (its MDL marks its own mapping TODO): the specification's cone around
+       * the normal, full inside inner_angle, falling off smoothly to 0 at outer_angle (none when outer <= inner).
+       * The angles are from the normal, in degrees. */
+      const Val cosTheta = Math("absolute", VMath("dot_product", input("normal"), Geometry("Incoming"), Const(0.0f), true));
+      const Val inner = input("inner_angle"), outer = input("outer_angle");
+      const auto cosOf = [&](const Val &degrees) {
+        return Math("cosine", Math("multiply", degrees, Const(M_PI_F / 180.0f)));
+      };
+      const Val edge = cosOf(Math("maximum", inner, outer));
+      const Val full = cosOf(inner);
+      /* outer <= inner: a hard edge at inner. */
+      const Val soft = Math("greater_than", outer, inner);
+      const Val start = Mix(Kind::Float, soft, Math("subtract", full, Const(1e-4f)), edge);
+      ShaderNode *range = Create("map_range");
+      SetEnum(range, "range_type", "smoothstep");
+      SetBool(range, "clamp", true);
+      Link(cosTheta, In(range, "Value"));
+      Link(start, In(range, "From Min"));
+      Link(full, In(range, "From Max"));
+      Link(Const(0.0f), In(range, "To Min"));
+      Link(Const(1.0f), In(range, "To Max"));
+      ShaderNode *emission = Create("emission");
+      Link(Op(Kind::Vec3, "multiply", "multiply", input("color"), Cast(Of(Out(range, "Result"), Kind::Float), Kind::Vec3)),
+           In(emission, "Color"));
+      Link(Const(1.0f), In(emission, "Strength"));
+      return Of(Out(emission, "Emission"), Kind::Closure);
+    }
+    if (category == "measured_edf") {
+      Warn("measured_edf is rendered as uniform emission (its IES profile is not read)");
+      ShaderNode *emission = Create("emission");
+      Link(input("color"), In(emission, "Color"));
+      Link(Const(1.0f), In(emission, "Strength"));
+      return Of(Out(emission, "Emission"), Kind::Closure);
     }
     if (category == "uniform_edf") {
       ShaderNode *emission = Create("emission");
@@ -1522,20 +2440,79 @@ class Translator {
     if (category == "volumematerial") {
       return input("volumeshader");
     }
-    if (category == "layer" || category == "add") {
-      /* Cycles has no layering: the top layer is added, which is too bright where the top
-       * reflects. */
-      return AddClosures(input(category == "layer" ? "top" : "in1"),
-                         input(category == "layer" ? "base" : "in2"));
+    /* Layering as MaterialX's GLSL (Storm): the base under the top's throughput, the throughputs combined. */
+    if (category == "layer") {
+      const Val top = input("top"), base = input("base");
+      if (base.out && base.out->parent->type->name.string().find("volume") != std::string::npos) {
+        /* A BSDF over a VDF: a surface over its interior (MaterialX's layer_vdf). Cycles renders the interior as the
+         * material's volume (the surface terminal takes it, Translate); over an opaque base it is not seen. */
+        Val v = WithThroughput(top, ThroughputOf(top));
+        v.interior = std::make_shared<Val>(base);
+        v.opaque = std::make_shared<Val>(OpaqueOf(top));
+        return v;
+      }
+      /* Over a BSDF base the top's transmission goes into the base: the top without it. */
+      const Val t = ThroughputOf(top);
+      const Val throughput = Math("multiply", t, ThroughputOf(base));
+      Val v = WithThroughput(AddClosures(OpaqueOf(top), Weighted(base, t)), throughput);
+      if (base.opaque) {
+        v.opaque = std::make_shared<Val>(
+            WithThroughput(AddClosures(OpaqueOf(top), Weighted(*base.opaque, t)), throughput));
+      }
+      /* The base's interior stays (a coat over a glass over honey); the top's does not: its transmission goes into
+       * the base, its interior is never reached (Lama's dielectric over a diffuse base). */
+      return WithInterior(v, InteriorOf(base, Val()));
+    }
+    if (category == "add") {
+      const Val a = input("in1"), b = input("in2");
+      const Val throughput = Math(
+          "maximum", Math("subtract", Math("add", ThroughputOf(a), ThroughputOf(b)), Const(1.0f)), Const(0.0f));
+      Val v = WithThroughput(AddClosures(a, b), throughput);
+      if (a.opaque || b.opaque) {
+        v.opaque = std::make_shared<Val>(WithThroughput(AddClosures(OpaqueOf(a), OpaqueOf(b)), throughput));
+      }
+      return WithInterior(v, InteriorOf(a, b));
     }
     if (category == "mix") {
-      return Mix(Kind::Closure, input("mix"), input("bg"), input("fg"));
+      const Val mix = input("mix"), bg = input("bg"), fg = input("fg");
+      const Val throughput = Mix(Kind::Float, Cast(mix, Kind::Float), ThroughputOf(bg), ThroughputOf(fg));
+      Val v = WithThroughput(Mix(Kind::Closure, mix, bg, fg), throughput);
+      if (bg.opaque || fg.opaque) {
+        v.opaque = std::make_shared<Val>(
+            WithThroughput(Mix(Kind::Closure, mix, OpaqueOf(bg), OpaqueOf(fg)), throughput));
+      }
+      /* Interiors mixed as the surfaces are (one side's absent: its share of the volume is none). */
+      if (bg.interior || fg.interior) {
+        const Val none = [] {
+          Val v;
+          v.kind = Kind::Closure;
+          return v;
+        }();
+        v.interior = std::make_shared<Val>(Mix(Kind::Closure,
+                                               mix,
+                                               bg.interior ? *bg.interior : none,
+                                               fg.interior ? *fg.interior : none));
+      }
+      return v;
     }
     if (category == "multiply") {
-      return Weighted(input("in1"), Average(input("in2")));
+      const Val closure = input("in1"), weight = input("in2");
+      /* An emission's colour can be scaled exactly; other closures by the weight's average (Cycles mixes
+       * closures by a float). */
+      if (weight.kind != Kind::Float && IsEmission(closure)) {
+        return ScaleEmission(closure, weight);
+      }
+      Val v = WithThroughput(Weighted(closure, Average(weight)), ThroughputOf(closure));
+      if (closure.opaque) {
+        v.opaque = std::make_shared<Val>(
+            WithThroughput(Weighted(*closure.opaque, Average(weight)), ThroughputOf(closure)));
+      }
+      /* Scaling a surface's response leaves its interior's medium as it is. */
+      return WithInterior(v, InteriorOf(closure, Val()));
     }
     if (category == "surface") {
-      return Opacity(AddClosures(input("bsdf"), input("edf")), input("opacity"));
+      const Val bsdf = input("bsdf");
+      return WithInterior(Opacity(AddClosures(bsdf, input("edf")), input("opacity")), InteriorOf(bsdf, Val()));
     }
     if (category == "surface_unlit") {
       ShaderNode *emission = Create("emission");
@@ -1593,6 +2570,8 @@ class Translator {
     Val transmissionWeight;
     Val coatWeight, coatRoughness, coatIor, coatTint, coatNormal;
     Val sheenWeight, sheenRoughness, sheenTint;
+    /* The sheen is Conty-Kulla's (Standard Surface, glTF), not Zeltner's as Cycles' (OpenPBR's fuzz). */
+    bool sheenContyKulla = false;
     Val emissionColor, emissionStrength;
     Val thinFilmThickness, thinFilmIor, thinWall;
   };
@@ -1617,15 +2596,26 @@ class Translator {
     set(p.specularTint, "Specular Tint");
     set(p.anisotropic, "Anisotropic");
     set(p.anisotropicRotation, "Anisotropic Rotation");
-    LinkGeom(p.tangent, In(bsdf, "Tangent"));
+    /* MaterialX's tangent (the UV map's) only where the highlight is anisotropic: Cycles computes a UV tangent for
+     * every mesh using the material. */
+    if (!(p.anisotropic.isConstant() && p.anisotropic.c.x == 0.0f)) {
+      Link(p.tangent, In(bsdf, "Tangent"));
+    }
     set(p.transmissionWeight, "Transmission Weight");
     set(p.coatWeight, "Coat Weight");
     set(p.coatRoughness, "Coat Roughness");
     set(p.coatIor, "Coat IOR");
     set(p.coatTint, "Coat Tint");
     LinkGeom(p.coatNormal, In(bsdf, "Coat Normal"));
-    set(p.sheenWeight, "Sheen Weight");
-    set(p.sheenRoughness, "Sheen Roughness");
+    if (p.sheenContyKulla && !(p.sheenWeight.isConstant() && p.sheenWeight.c.x == 0.0f)) {
+      const Sheen sheen = ContyKullaOnZeltner(NdotV(p.normal), p.sheenRoughness);
+      set(Math("multiply", p.sheenWeight, sheen.scale), "Sheen Weight");
+      set(sheen.roughness, "Sheen Roughness");
+    }
+    else {
+      set(p.sheenWeight, "Sheen Weight");
+      set(p.sheenRoughness, "Sheen Roughness");
+    }
     set(p.sheenTint, "Sheen Tint");
     set(p.emissionColor, "Emission Color");
     set(p.emissionStrength, "Emission Strength");
@@ -1633,6 +2623,16 @@ class Translator {
     set(p.thinFilmIor, "Thin Film IOR");
     set(p.thinWall, "Thin Wall");
     return Of(Out(bsdf, "BSDF"), Kind::Closure);
+  }
+
+  /* The Principled BSDF's anisotropy for an aspect of sqrt(1 - a) (Standard Surface's and OpenPBR's): its own is
+   * sqrt(1 - 0.9 an), the same up to a = 0.9. */
+  Val AnisotropyOf(const Val &a)
+  {
+    if (a.isConstant()) {
+      return Const(std::clamp(a.c.x / 0.9f, 0.0f, 1.0f));
+    }
+    return Math("minimum", Math("maximum", Math("divide", a, Const(0.9f)), Const(0.0f)), Const(1.0f));
   }
 
   /* The Principled BSDF uses the base color for subsurface scattering and transmission. */
@@ -1665,7 +2665,9 @@ class Translator {
     p.ior = input("specular_IOR");
     p.specularLevel = Math("multiply", input("specular"), Const(0.5f));
     p.specularTint = input("specular_color");
-    p.anisotropic = input("specular_anisotropy");
+    /* Standard Surface's roughness_anisotropy: alpha / aspect, alpha * aspect with aspect = sqrt(1 - a), the
+     * Principled BSDF's aspect is sqrt(1 - 0.9 an). */
+    p.anisotropic = AnisotropyOf(input("specular_anisotropy"));
     p.anisotropicRotation = input("specular_rotation");
     p.transmissionWeight = input("transmission");
     p.subsurfaceWeight = input("subsurface");
@@ -1675,6 +2677,7 @@ class Translator {
     p.sheenWeight = input("sheen");
     p.sheenTint = input("sheen_color");
     p.sheenRoughness = input("sheen_roughness");
+    p.sheenContyKulla = true;
     p.coatWeight = input("coat");
     p.coatTint = input("coat_color");
     p.coatRoughness = input("coat_roughness");
@@ -1695,11 +2698,18 @@ class Translator {
   {
     Principled p;
     const Val baseColor = input("base_color");
+    /* With a transmission depth, the transmission colour is the interior's (Beer's law over that depth), the
+     * surface's tint white (OpenPBR's graph: if_transmission_tint). */
+    const Val depth = input("transmission_depth");
+    const bool medium = !IsZero(depth);
+    const Val hasDepth = Math("greater_than", depth, Const(0.0f));
+    const Val transmissionTint = medium ? Mix(Kind::Vec3, hasDepth, input("transmission_color"), Const(1.0f, 1.0f, 1.0f)) :
+                                          input("transmission_color");
     p.baseColor = BaseColor(Mul(Kind::Vec3, baseColor, input("base_weight")),
                             input("subsurface_weight"),
                             input("subsurface_color"),
                             input("transmission_weight"),
-                            input("transmission_color"));
+                            transmissionTint);
     const Val coatWeight = input("coat_weight");
     if (!IsZero(coatWeight)) {
       /* Darkening of the base under the coat by internal reflections, as in the OpenPBR node
@@ -1726,11 +2736,23 @@ class Translator {
     }
     p.metallic = input("base_metalness");
     p.diffuseRoughness = input("base_diffuse_roughness");
-    p.roughness = input("specular_roughness");
+    /* OpenPBR's anisotropy: alpha_x = r^2 sqrt(2 / (1 + (1 - a)^2)), alpha_y = (1 - a) alpha_x. Their geometric
+     * mean, Cycles' squared roughness, is r^2 sqrt(2 (1 - a) / (1 + (1 - a)^2)), their aspect sqrt(1 - a) as
+     * Standard Surface's. */
+    {
+      const Val a = input("specular_roughness_anisotropy");
+      const Val inverse = Math("subtract", Const(1.0f), Math("minimum", Math("maximum", a, Const(0.0f)), Const(1.0f)));
+      const Val spread = Math("divide",
+                              Math("multiply", Const(2.0f), inverse),
+                              Math("multiply_add", inverse, inverse, Const(1.0f)));
+      p.roughness = a.isConstant() && a.c.x == 0.0f ?
+                        input("specular_roughness") :
+                        Math("multiply", input("specular_roughness"), Math("sqrt", Math("sqrt", spread)));
+      p.anisotropic = AnisotropyOf(a);
+    }
     p.ior = input("specular_ior");
     p.specularLevel = Math("multiply", input("specular_weight"), Const(0.5f));
     p.specularTint = input("specular_color");
-    p.anisotropic = input("specular_roughness_anisotropy");
     p.transmissionWeight = input("transmission_weight");
     p.subsurfaceWeight = input("subsurface_weight");
     p.subsurfaceRadius = Mul(
@@ -1756,7 +2778,29 @@ class Translator {
     p.thinWall = input("geometry_thin_walled");
     p.normal = input("geometry_normal");
     p.tangent = input("geometry_tangent");
-    return CreatePrincipled(p);
+    const Val surface = CreatePrincipled(p);
+    if (!medium) {
+      return surface;
+    }
+    /* The interior medium of OpenPBR's graph (dielectric_volume): extinction -ln(transmission_color) / depth,
+     * scattering transmission_scatter / depth, absorption their difference, raised to be non-negative; none without
+     * a depth. The material's volume (Translate). */
+    const Val inverseDepth = Math("divide", hasDepth, Math("maximum", depth, Const(1e-8f)));
+    const Val color = Op(Kind::Vec3, "maximum", "maximum", input("transmission_color"), Const(1e-6f, 1e-6f, 1e-6f));
+    const Val extinction = Scale(Op(Kind::Vec3, "logarithm", nullptr, color, Const(2.718281828f)),
+                                 Math("multiply", inverseDepth, Const(-1.0f)));
+    const Val scattering = Scale(input("transmission_scatter"), inverseDepth);
+    const Val absorption = VMath("subtract", extinction, scattering);
+    const Val lowest = Math("minimum",
+                            Math("minimum", Component(absorption, 0), Component(absorption, 1)),
+                            Component(absorption, 2));
+    ShaderNode *volume = Create("volume_coefficients");
+    Link(VMath("subtract", absorption, Cast(Math("minimum", lowest, Const(0.0f)), Kind::Vec3)),
+         In(volume, "Absorption Coefficients"));
+    Link(scattering, In(volume, "Scatter Coefficients"));
+    Link(input("transmission_scatter_anisotropy"), In(volume, "Anisotropy"));
+    Link(Const(0.0f, 0.0f, 0.0f), In(volume, "Emission Coefficients"));
+    return WithInterior(surface, Of(Out(volume, "Volume"), Kind::Closure));
   }
 
   template<typename InputFn> Val UsdPreviewSurface(const InputFn &input)
@@ -1787,7 +2831,10 @@ class Translator {
     p.specularTint = input("specular_color");
     p.sheenWeight = Const(1.0f);
     p.sheenTint = input("sheen_color");
-    p.sheenRoughness = input("sheen_roughness");
+    /* glTF's sheen roughness is perceptual: MaterialX's graph squares it for the sheen BSDF (KHR_materials_sheen). */
+    const Val sheenRoughness = input("sheen_roughness");
+    p.sheenRoughness = Math("multiply", sheenRoughness, sheenRoughness);
+    p.sheenContyKulla = true;
     p.coatWeight = input("clearcoat");
     p.coatRoughness = input("clearcoat_roughness");
     p.coatNormal = input("clearcoat_normal");
@@ -1802,10 +2849,16 @@ class Translator {
 };
 
 /* The node of the document that the terminal connects to. */
+/* The terminal node of the document, by the name of its USD shader. HdMtlx names the material node
+ * after that shader and renames the shader itself when the shader and its material have the same
+ * name (usdMtlx's looks: Materials/Bishop_B/Bishop_B), so a material node found by the name stands
+ * for the shader connected to it. */
 mx::NodePtr FindTerminalNode(const mx::DocumentPtr &doc, const std::string &name)
 {
   if (mx::NodePtr node = doc->getNode(name)) {
-    return node;
+    if (node->getType() != mx::MATERIAL_TYPE_STRING) {
+      return node;
+    }
   }
   for (const mx::NodePtr &material : doc->getMaterialNodes()) {
     for (const mx::InputPtr &input : material->getInputs()) {
@@ -1956,6 +3009,14 @@ unique_ptr<ShaderGraph> BuildMaterialXShaderGraph(const SdfPath &materialId,
     if (result.out) {
       graph->connect(result.out, graph->output()->input(graphInput));
       anyLinked = true;
+    }
+    /* A surface over its interior (a BSDF layered over a VDF): the interior is the material's volume, unless the
+     * material has one of its own. */
+    ShaderInput *volume = graph->output()->input("Volume");
+    if (terminalName == MaterialXTokens->surface && result.interior && result.interior->out && !volume->link &&
+        !networkInterface.GetTerminalConnection(MaterialXTokens->volume).first)
+    {
+      graph->connect(result.interior->out, volume);
     }
   }
 
