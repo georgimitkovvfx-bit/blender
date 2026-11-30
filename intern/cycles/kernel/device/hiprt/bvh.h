@@ -43,6 +43,7 @@ ccl_device_inline void set_intersect_point(const hiprtHit &hit, ccl_private Inte
   isect->v = hit.uv.y;
 
   isect->object = object;
+  isect->instance = -1; /* no nested instancing (USD Nodes ADR 0082) */
 
   if (primitive_type & PRIMITIVE_CURVE) {
     const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
@@ -539,7 +540,8 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
                                                 ccl_private LocalIntersection *local_isect,
                                                 const int local_object,
                                                 ccl_private uint *lcg_state,
-                                                const int max_hits)
+                                                const int max_hits,
+                                                const int local_instance = -1)
 {
   if (local_isect != nullptr) {
     local_isect->num_hits = 0;
