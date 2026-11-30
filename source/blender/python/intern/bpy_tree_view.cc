@@ -31,7 +31,7 @@
  *   rows can be dragged onto rows of the same view. `drop_tooltip` says what a drop would do, ""
  *   when it cannot be dropped there (location "" while Blender only asks whether at all);
  *   `drop` does it. Locations are "INTO", and "BEFORE" / "AFTER" when the delegate has
- *   `reorder = True`. A drag carries the row's id as a string (`WM_DRAG_STRING`) marked with the
+ *   `reorder = True`. A drag carries the row's id as a string (`WM_DRAG_PYTHON_VIEW_ITEM`) marked with the
  *   view's name, so other strings and other views' rows are not taken. `_bpy_tree_view.drag_drop`
  *   says this Blender has it.
  * A row's label names it among its siblings (as a prim's name does): Blender matches the rows of
@@ -118,10 +118,10 @@ std::string drag_payload(const std::string &view_name, const std::string &id)
 /* The id of a row of the view named `view_name` that `drag` carries, if it carries one. */
 std::optional<std::string> dragged_id(const wmDrag &drag, const std::string &view_name)
 {
-  if (drag.type != WM_DRAG_STRING) {
+  if (drag.type != WM_DRAG_PYTHON_VIEW_ITEM) {
     return std::nullopt;
   }
-  const std::string &payload = WM_drag_get_string(&drag);
+  const std::string &payload = *static_cast<const std::string *>(drag.poin);
   const std::string head = std::string(DRAG_MARK) + view_name + "\n";
   if (payload.compare(0, head.size(), head) != 0) {
     return std::nullopt;
@@ -154,7 +154,7 @@ class PyDragController : public ui::AbstractViewItemDragController {
 
   std::optional<eWM_DragDataType> get_drag_type() const override
   {
-    return WM_DRAG_STRING;
+    return WM_DRAG_PYTHON_VIEW_ITEM;
   }
 
   void *create_drag_data() const override

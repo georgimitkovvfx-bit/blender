@@ -6765,8 +6765,18 @@ class VIEW3D_PT_shading(Panel):
 def _shading_own_engine(context):
     # USDNODES: a viewport drawn by its own render engine (`View3DShading.render_engine`, USD Nodes'
     # USD mode): Blender's shading options do not apply, the engine's add-on draws its own.
+    # Only a registered engine draws it (`ED_view3d_shading_has_own_engine`).
     space = context.space_data
-    return space is not None and space.type == 'VIEW_3D' and bool(getattr(space.shading, "render_engine", ""))
+    engine = getattr(space.shading, "render_engine", "") if space is not None and space.type == 'VIEW_3D' else ""
+    if not engine:
+        return False
+    classes = list(bpy.types.RenderEngine.__subclasses__())  # Hydra engines are subclasses of subclasses
+    while classes:
+        cls = classes.pop()
+        if getattr(cls, "bl_idname", None) == engine and cls.is_registered:
+            return True
+        classes.extend(cls.__subclasses__())
+    return False
 
 
 class VIEW3D_PT_shading_lighting(Panel):

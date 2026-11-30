@@ -499,14 +499,15 @@ void BlenderSync::sync_instance_array_owners(blender::Depsgraph &b_depsgraph,
     {
       continue;
     }
+    const bool render = data.eval_mode == blender::DAG_EVAL_RENDER;
     if (motion_time != 0.0f) {
-      if (instance_array_owners_.count(b_ob->id.name + 2)) {
-        sync_instance_arrays_motion(*b_ob, motion_time);
+      if (instance_array_owners_.count(instance_arrays_uid(*b_ob))) {
+        sync_instance_arrays_motion(*b_ob, motion_time, render);
         owners.add(DEG_get_original(b_ob));
       }
     }
-    else if (sync_instance_arrays(b_view_layer, *b_ob, culling)) {
-      instance_array_owners_.insert(b_ob->id.name + 2);
+    else if (sync_instance_arrays(b_view_layer, *b_ob, culling, render)) {
+      instance_array_owners_.insert(instance_arrays_uid(*b_ob));
       owners.add(DEG_get_original(b_ob));
     }
   }

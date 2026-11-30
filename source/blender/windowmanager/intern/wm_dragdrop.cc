@@ -456,7 +456,8 @@ void WM_drag_data_free(eWM_DragDataType dragtype, void *poin)
       wm_drag_free_path_data(&path_data);
       break;
     }
-    case WM_DRAG_STRING: {
+    case WM_DRAG_STRING:
+    case WM_DRAG_PYTHON_VIEW_ITEM: {
       std::string *str = static_cast<std::string *>(poin);
       MEM_delete(str);
       break;

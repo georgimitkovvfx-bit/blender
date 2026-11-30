@@ -645,7 +645,7 @@ struct View3DShading {
   char aov_name[64] = "";
   /** USDNODES: the render engine drawing this viewport (#RenderEngineType.idname) in every shading,
    * see #render_engine_shading; empty: Blender's own drawing and the scene's engine. */
-  char render_engine[32] = "";
+  char render_engine[/*BKE_ST_MAXNAME*/ 64] = "";
 
   struct IDProperty *prop = nullptr;
   void *_pad2 = nullptr;

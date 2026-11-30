@@ -21,9 +21,7 @@
 #  include "DNA_scene_types.h"
 
 #  include <pxr/usd/sdf/layer.h>
-#  include <pxr/usd/usd/primRange.h>
 #  include <pxr/usd/usd/stage.h>
-#  include <pxr/usd/usdGeom/gprim.h>
 
 CCL_NAMESPACE_BEGIN
 
@@ -46,7 +44,7 @@ static std::string proxy_layer_identifier(const blender::Scene &b_scene)
 void BlenderSync::sync_usd_stage(const blender::Scene &b_scene, const float frame)
 {
   const std::string identifier = session_ ? proxy_layer_identifier(b_scene) : "";
-  LOG_INFO << "USD proxies: session " << (session_ ? "set" : "missing") << ", layer '" << identifier << "'";
+  LOG_DEBUG << "USD proxies: session " << (session_ ? "set" : "missing") << ", layer '" << identifier << "'";
   if (identifier.empty()) {
     free_usd_stage();
     return;
@@ -64,17 +62,8 @@ void BlenderSync::sync_usd_stage(const blender::Scene &b_scene, const float fram
         session_, PXR_NS::UsdStage::Open(layer, PXR_NS::UsdStage::LoadAll));
   }
   const size_t objects_before = scene->objects.size();
-  {
-    size_t prims = 0, instances = 0, gprims = 0;
-    for (const PXR_NS::UsdPrim &prim : usd_stage_->stage_scene->stage()->Traverse(PXR_NS::UsdTraverseInstanceProxies())) {
-      prims++;
-      instances += prim.IsInstance();
-      gprims += prim.IsA<PXR_NS::UsdGeomGprim>();
-    }
-    LOG_INFO << "USD proxies: stage prims " << prims << ", instances " << instances << ", gprims " << gprims;
-  }
   usd_stage_->stage_scene->sync(frame);
-  LOG_INFO << "USD proxies: synced " << identifier << " at frame " << frame << ", scene objects "
+  LOG_DEBUG << "USD proxies: synced " << identifier << " at frame " << frame << ", scene objects "
            << objects_before << " -> " << scene->objects.size() << ", geometry " << scene->geometry.size();
 }
 

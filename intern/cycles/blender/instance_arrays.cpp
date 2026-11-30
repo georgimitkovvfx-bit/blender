@@ -24,8 +24,10 @@
 #include "util/log.h"
 
 #include "BKE_geometry_set.hh"
+#include "BKE_geometry_set_instances.hh"
 #include "BKE_instances.hh"
 #include "BKE_object_types.hh"
+#include "DEG_depsgraph_query.hh"
 #include "BLI_hash_c.hh"
 #include "BLI_listbase.hh"
 #include "DNA_mesh_types.h"
@@ -56,13 +58,17 @@ struct OwnerArrays {
   vector<InstanceGroup *> groups;
   /* Outside the scene's objects: what each array's placements copy. */
   vector<unique_ptr<Object>> prototypes;
-  /* The owner and every object its chains place, by name: an update of one of them rebuilds the owner. */
-  set<std::string> objects;
+  /* The owner and every object its chains place, by session id (a local and a linked object may share a name): an
+   * update of one of them rebuilds the owner. */
+  set<uint32_t> objects;
+  /* The view layer it was made for (its holdout and indirect-only settings are the prototypes'). */
+  std::string view_layer;
   bool seen = false;
 };
 
 struct BlenderInstanceArrays {
-  std::unordered_map<std::string, OwnerArrays> owners;
+  /* By the owner's session id. */
+  std::unordered_map<uint32_t, OwnerArrays> owners;
 };
 
 static void free_owner(Scene *scene, OwnerArrays &owner)
@@ -102,6 +108,9 @@ static const blender::bke::Instances *instances_of(const blender::Object &b_ob)
  * with any, its instances' persistent ids get one more level — left to the copies. */
 static bool has_other_components(const blender::Object &b_ob)
 {
+  if (!b_ob.runtime->geometry_set_eval) {
+    return false;
+  }
   const blender::bke::GeometrySet &geometry = *b_ob.runtime->geometry_set_eval;
   return (b_ob.type != blender::OB_MESH && geometry.get_mesh()) ||
          (b_ob.type != blender::OB_VOLUME && geometry.get_volume()) ||
@@ -109,6 +118,32 @@ static bool has_other_components(const blender::Object &b_ob)
           geometry.has<blender::bke::CurveComponent>()) ||
          (b_ob.type != blender::OB_POINTCLOUD && geometry.get_pointcloud()) ||
          (b_ob.type != blender::OB_GREASE_PENCIL && geometry.get_grease_pencil());
+}
+
+/* Viewport or final render: the restrict and Show Instancer flags Blender's dupli list reads. */
+struct ChainMode {
+  int hide;
+  int show_instancer;
+  explicit ChainMode(const bool render)
+      : hide(render ? blender::OB_HIDE_RENDER : blender::OB_HIDE_VIEWPORT),
+        show_instancer(render ? blender::OB_DUPLI_FLAG_RENDER : blender::OB_DUPLI_FLAG_VIEWPORT)
+  {
+  }
+};
+
+/* Blender makes no duplis of an object disabled in this mode (object_dupli.cc, get_dupli_generator): a placed object's
+ * own instances are then not placed, its copies still render. */
+static bool makes_nested_copies(const blender::Object &b_ob, const ChainMode &mode)
+{
+  return (b_ob.visibility_flag & mode.hide) == 0;
+}
+
+/* A copy of `b_ob` shows its own mesh unless it has instances and Show Instancer is off (BKE_object_visibility on the
+ * dupli iterator's copy, whatever its restrict flags). */
+static bool copy_shows_itself(const blender::Object &b_ob, const ChainMode &mode)
+{
+  return !blender::bke::object_has_geometry_set_instances(b_ob) ||
+         (b_ob.duplicator_visibility_flag & mode.show_instancer) != 0;
 }
 
 /* What a reference places: an object, directly or — as Object Info › As Instance gives it — wrapped in a geometry
@@ -148,6 +183,12 @@ static Placed resolve_reference(const blender::bke::InstanceReference &reference
   placed.inner_id = inner->unique_ids()[0];
   placed.wrapped = true;
   return placed;
+}
+
+/* An object's session id, unique and stable while Blender runs; evaluated copies carry 0: the original's. */
+uint32_t BlenderSync::instance_arrays_uid(const blender::Object &b_ob)
+{
+  return blender::DEG_get_original_id(&b_ob.id)->session_uid;
 }
 
 static bool needs_per_copy_attributes(Geometry *geometry)
@@ -235,20 +276,24 @@ static bool split_levels(const blender::bke::Instances &instances,
   return true;
 }
 
-/* An object a chain may place: a mesh object that places nothing by itself, whose own instances (Geometry Nodes)
- * place such objects too. */
-static bool chain_object(const blender::Object &b_ob, const int depth, const char *&reason)
+/* An object a chain may place: a mesh object that places nothing by itself and has no other components (Blender
+ * makes copies of those), whose own instances (Geometry Nodes) place such objects too. */
+static bool chain_object(const blender::Object &b_ob, const int depth, const ChainMode &mode, const char *&reason)
 {
   if (b_ob.type != blender::OB_MESH || places_by_itself(b_ob)) {
     reason = "a placed object that is not a plain mesh object";
     return false;
   }
+  if (has_other_components(b_ob)) {
+    reason = "a placed object with other components (curves, points, volumes)";
+    return false;
+  }
   const blender::bke::Instances *instances = instances_of(b_ob);
-  if (!instances || instances->instances_num() == 0) {
+  if (!instances || instances->instances_num() == 0 || !makes_nested_copies(b_ob, mode)) {
     return true;
   }
-  if (depth >= kMaxChainDepth || has_other_components(b_ob)) {
-    reason = "nesting too deep, or a placed object with other components";
+  if (depth >= kMaxChainDepth) {
+    reason = "nesting too deep";
     return false;
   }
   for (const blender::bke::InstanceReference &reference : instances->references()) {
@@ -257,7 +302,7 @@ static bool chain_object(const blender::Object &b_ob, const int depth, const cha
       reason = "a collection or geometry reference";
       return false;
     }
-    if (!chain_object(*placed.object, depth + 1, reason)) {
+    if (!chain_object(*placed.object, depth + 1, mode, reason)) {
       return false;
     }
   }
@@ -271,14 +316,14 @@ struct Chain {
   blender::Object *object;
 };
 
-static bool collect_chains(const blender::Object &b_ob, vector<Chain> &chains)
+static bool collect_chains(const blender::Object &b_ob, const ChainMode &mode, vector<Chain> &chains)
 {
   chains.clear();
   const std::function<bool(blender::Object &, vector<ChainLevel> &)> walk = [&](blender::Object &placed,
                                                                                vector<ChainLevel> &levels) {
     chains.push_back({levels, &placed});
     const blender::bke::Instances *inner = instances_of(placed);
-    if (!inner || inner->instances_num() == 0) {
+    if (!inner || inner->instances_num() == 0 || !makes_nested_copies(placed, mode)) {
       return true;
     }
     vector<ChainLevel> split;
@@ -313,7 +358,8 @@ static bool collect_chains(const blender::Object &b_ob, vector<Chain> &chains)
 
 bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
                                        blender::Object &b_ob,
-                                       BlenderObjectCulling &culling)
+                                       BlenderObjectCulling &culling,
+                                       const bool render)
 {
   const blender::bke::Instances *instances = instances_of(b_ob);
   if (!instances || instances->instances_num() == 0) {
@@ -329,13 +375,25 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
   if (culling.enabled()) {
     return copies("culling");
   }
-  const std::string name = b_ob.id.name + 2;
+  const ChainMode mode(render);
+  const char *name = b_ob.id.name + 2;
+  const uint32_t uid = instance_arrays_uid(b_ob);
   if (!instance_arrays_) {
     instance_arrays_ = new BlenderInstanceArrays();
   }
-  if (const auto kept = instance_arrays_->owners.find(name); kept != instance_arrays_->owners.end()) {
-    const bool changed = std::any_of(kept->second.objects.begin(), kept->second.objects.end(),
-                                     [&](const std::string &object) { return instance_arrays_updated_.count(object); });
+  if (const auto kept = instance_arrays_->owners.find(uid); kept != instance_arrays_->owners.end()) {
+    /* Rebuilt when an object it places changed, for another view layer, or when a material now reads per-copy
+     * attributes (a material update tags no object). */
+    const bool changed =
+        std::any_of(kept->second.objects.begin(),
+                    kept->second.objects.end(),
+                    [&](const uint32_t object) { return instance_arrays_updated_.count(object); }) ||
+        kept->second.view_layer != b_view_layer.name ||
+        std::any_of(kept->second.prototypes.begin(),
+                    kept->second.prototypes.end(),
+                    [](const unique_ptr<Object> &prototype) {
+                      return needs_per_copy_attributes(prototype->get_geometry());
+                    });
     if (!changed) {
       /* As made: its prototypes' geometry is still in use (Blender's sync deletes what no object used). */
       for (const unique_ptr<Object> &prototype : kept->second.prototypes) {
@@ -357,7 +415,7 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
   for (const blender::bke::InstanceReference &reference : instances->references()) {
     const Placed placed = resolve_reference(reference);
     const char *reason = "a collection or geometry reference";
-    if (!placed.object || !chain_object(*placed.object, 1, reason)) {
+    if (!placed.object || !chain_object(*placed.object, 1, mode, reason)) {
       return copies(reason);
     }
   }
@@ -365,7 +423,7 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
   /* The chains: each object placed through the levels above it, its own mesh at the end of one (a prototype synced as
    * Blender's copies of it are), its own instances one level deeper. */
   vector<Chain> chains;
-  if (!collect_chains(b_ob, chains)) {
+  if (!collect_chains(b_ob, mode, chains)) {
     return copies("a collection or geometry reference");
   }
 
@@ -383,6 +441,9 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
     if (!mesh || mesh->faces_num == 0) {
       continue; /* an object that only places others (a tree of leaves without a trunk) */
     }
+    if (!copy_shows_itself(placed, mode)) {
+      continue; /* Show Instancer off: Blender's copies of it show only what it places */
+    }
     bool use_holdout = false;
     const PathRayVisibility visibility = object_visibility(b_view_layer, b_ob, placed, use_holdout);
     if (visibility == PATH_RAY_VISIBILITY_NONE) {
@@ -399,6 +460,12 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
     prototypes[c]->set_geometry(geometry);
     sync_object_settings(prototypes[c].get(), b_ob, placed, b_ob_info, use_holdout, visibility);
     prototypes[c]->set_tfm(transform_identity());
+    /* As Blender's copies: the instancer's colour (DEG_iterator_temp_object_from_dupli), and a Geometry Nodes
+     * instance's dupli coordinates (orco and uv zero, sync_object's 0.5 * orco - 0.5). */
+    prototypes[c]->set_color(make_float3(b_ob.color[0], b_ob.color[1], b_ob.color[2]));
+    prototypes[c]->set_alpha(b_ob.color[3]);
+    prototypes[c]->set_dupli_generated(make_float3(-0.5f, -0.5f, -0.5f));
+    prototypes[c]->set_dupli_uv(zero_float2());
 
     /* Motion as sync_object_motion_init gives Blender's copies: the steps of the owner and the placed object; the
      * prototype's own motion is the identity (its placements move with their elements). */
@@ -425,11 +492,12 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
    * Blender's random id of every placement (outer-major), or, for chains too large for that, each level its own. */
   InstanceExpansion *expansion = InstanceExpansion::get(scene);
   size_t placements = 0;
-  OwnerArrays &owner = instance_arrays_->owners[name];
+  OwnerArrays &owner = instance_arrays_->owners[uid];
   owner.seen = true;
-  owner.objects.insert(name);
+  owner.view_layer = b_view_layer.name;
+  owner.objects.insert(uid);
   for (const Chain &chain : chains) {
-    owner.objects.insert(chain.object->id.name + 2);
+    owner.objects.insert(instance_arrays_uid(*chain.object));
   }
   vector<ChainRecord> &records = owner.chains;
   records.assign(chains.size(), ChainRecord());
@@ -500,18 +568,18 @@ bool BlenderSync::sync_instance_arrays(blender::ViewLayer &b_view_layer,
   return true;
 }
 
-void BlenderSync::sync_instance_arrays_motion(blender::Object &b_ob, const float motion_time)
+void BlenderSync::sync_instance_arrays_motion(blender::Object &b_ob, const float motion_time, const bool render)
 {
   if (!instance_arrays_) {
     return;
   }
-  const auto found = instance_arrays_->owners.find(b_ob.id.name + 2);
+  const auto found = instance_arrays_->owners.find(instance_arrays_uid(b_ob));
   if (found == instance_arrays_->owners.end()) {
     return;
   }
   vector<ChainRecord> &records = found->second.chains;
   vector<Chain> chains;
-  if (!collect_chains(b_ob, chains) || chains.size() != records.size()) {
+  if (!collect_chains(b_ob, ChainMode(render), chains) || chains.size() != records.size()) {
     LOG_DEBUG << "Instance arrays: " << b_ob.id.name + 2 << " changed its chains at motion time " << motion_time
               << ": its copies keep still there";
     return;
@@ -550,7 +618,7 @@ void BlenderSync::sync_instance_arrays_motion(blender::Object &b_ob, const float
 void BlenderSync::begin_instance_arrays_sync()
 {
   if (instance_arrays_) {
-    for (auto &[name, owner] : instance_arrays_->owners) {
+    for (auto &[uid, owner] : instance_arrays_->owners) {
       owner.seen = false;
     }
   }
@@ -578,7 +646,7 @@ void BlenderSync::free_instance_arrays()
   if (!instance_arrays_) {
     return;
   }
-  for (auto &[name, owner] : instance_arrays_->owners) {
+  for (auto &[uid, owner] : instance_arrays_->owners) {
     free_owner(scene, owner);
   }
   delete instance_arrays_;

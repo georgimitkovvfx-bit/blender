@@ -1546,13 +1546,18 @@ static IDProperty **rna_View3DShading_idprops(PointerRNA *ptr)
 
 /* USDNODES: a viewport given its own engine keeps its shading as the look the engine shows and is
  * Rendered by it from now on; one whose own engine is taken away gets that look back as its
- * shading (whatever the scene's engine offers). */
+ * shading (whatever the scene's engine offers). Decided by the name, not by the engine being
+ * registered: an engine named before its add-on registers it (load order, a reload) still finds
+ * the viewport Rendered, by the scene's engine until then. Only a screen's viewports have one. */
 static void rna_3DViewShading_render_engine_set(PointerRNA *ptr, const char *value)
 {
+  if (ptr->owner_id == nullptr || GS(ptr->owner_id->name) != ID_SCR) {
+    return;
+  }
   View3DShading *shading = static_cast<View3DShading *>(ptr->data);
-  const bool had_own_engine = ED_view3d_shading_has_own_engine(shading);
+  const bool had_own_engine = shading->render_engine[0] != '\0';
   STRNCPY(shading->render_engine, value);
-  const bool has_own_engine = ED_view3d_shading_has_own_engine(shading);
+  const bool has_own_engine = shading->render_engine[0] != '\0';
   if (has_own_engine && !had_own_engine) {
     shading->render_engine_shading = shading->type;
     shading->type = OB_RENDER;
