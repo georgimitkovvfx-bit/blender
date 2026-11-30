@@ -77,7 +77,11 @@ class Engine {
   bool show_blender_scene_ = true;
 
  public:
-  Engine(RenderEngine *bl_engine, const std::string &render_delegate_name);
+  /* USDNODES: `delegate_settings`, the render delegate's settings when it is made — those it fixes
+   * then, as Cycles' device and GPUs (feature "engine_create_settings", USD Nodes plan 29 > I3). */
+  Engine(RenderEngine *bl_engine,
+         const std::string &render_delegate_name,
+         const pxr::HdRenderSettingsMap &delegate_settings = {});
   virtual ~Engine() = default;
 
   void sync(Depsgraph *depsgraph, bContext *context);

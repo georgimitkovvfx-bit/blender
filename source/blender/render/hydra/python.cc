@@ -29,35 +29,57 @@ template<typename T> T *pyrna_to_pointer(PyObject *pyobject, const StructRNA *rn
   return (ptr) ? static_cast<T *>(ptr->data) : nullptr;
 }
 
+static pxr::VtValue get_setting_val(PyObject *pyval);
+
 static PyObject *engine_create_func(PyObject * /*self*/, PyObject *args)
 {
-  PyObject *pyengine;
+  PyObject *pyengine, *pysettings = nullptr;
   char *engine_type, *render_delegate_id;
   if (!PyArg_ParseTuple(args,
                         "O" /* `engine` */
                         "s" /* `engine_type` */
                         "s" /* `render_delegate_id` */
+                        "|O" /* USDNODES: `delegate_settings`, a dict */
                         ":engine_create",
                         &pyengine,
                         &engine_type,
-                        &render_delegate_id))
+                        &render_delegate_id,
+                        &pysettings))
   {
     return nullptr;
   }
 
   RenderEngine *bl_engine = pyrna_to_pointer<RenderEngine>(pyengine, RNA_RenderEngine);
 
+  /* USDNODES: the delegate's settings when it is made (feature "engine_create_settings"). */
+  pxr::HdRenderSettingsMap delegate_settings;
+  if (pysettings && pysettings != Py_None) {
+    if (!PyDict_Check(pysettings)) {
+      PyErr_SetString(PyExc_TypeError, "engine_create: delegate_settings must be a dict");
+      return nullptr;
+    }
+    PyObject *pykey, *pyval;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(pysettings, &pos, &pykey, &pyval)) {
+      const char *key = PyUnicode_AsUTF8(pykey);
+      if (key == nullptr) {
+        return nullptr;
+      }
+      delegate_settings[pxr::TfToken(key)] = get_setting_val(pyval);
+    }
+  }
+
   CLOG_DEBUG(LOG_HYDRA_RENDER, "Engine %s", engine_type);
   Engine *engine = nullptr;
   try {
     if (STREQ(engine_type, "VIEWPORT")) {
-      engine = new ViewportEngine(bl_engine, render_delegate_id);
+      engine = new ViewportEngine(bl_engine, render_delegate_id, delegate_settings);
     }
     else if (STREQ(engine_type, "PREVIEW")) {
-      engine = new PreviewEngine(bl_engine, render_delegate_id);
+      engine = new PreviewEngine(bl_engine, render_delegate_id, delegate_settings);
     }
     else {
-      engine = new FinalEngine(bl_engine, render_delegate_id);
+      engine = new FinalEngine(bl_engine, render_delegate_id, delegate_settings);
     }
   }
   catch (std::runtime_error &e) {
@@ -520,7 +542,8 @@ PyObject *BPyInit_hydra()
                            "viewport_engine",
                            "viewport_looks",
                            "render_tags",
-                           "render_setting_vectors"}) {
+                           "render_setting_vectors",
+                           "engine_create_settings"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
