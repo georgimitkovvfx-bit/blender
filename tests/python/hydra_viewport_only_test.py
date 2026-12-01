@@ -64,6 +64,29 @@ def main():
         shading.render_engine = only.bl_idname
         results["a viewport's own engine"] = (shading.render_engine, only.bl_idname)
         shading.render_engine = ""
+
+    # A file opens without Rendered viewports (heavy); a viewport with its own engine keeps it, its look Rendered → Solid
+    # (USD Nodes: the user's viewport named its engine but Blender drew it, until USD mode went off and on).
+    views = [area.spaces[0] for screen in bpy.data.screens for area in screen.areas if area.type == "VIEW_3D"]
+    if len(views) >= 1:
+        own, plain_view = views[0], views[1] if len(views) > 1 else None
+        own.shading.render_engine = only.bl_idname
+        own.shading.type = "RENDERED"  # the look
+        own_key = (own.id_data.name, list(own.id_data.areas).index(next(a for a in own.id_data.areas
+                                                                     if a.spaces[0] == own)))
+        if plain_view is not None:
+            plain_view.shading.type = "RENDERED"
+        import os
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "own_engine.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path, load_ui=True)
+        screen = bpy.data.screens[own_key[0]]
+        loaded = screen.areas[own_key[1]].spaces[0].shading
+        results["on load: the viewport keeps its own engine"] = (loaded.render_engine, only.bl_idname)
+        results["on load: its Rendered look is Solid"] = (loaded.type, "SOLID")
+        loaded.render_engine = ""
+        results["and Solid once the engine is gone"] = (loaded.type, "SOLID")
     bpy.utils.unregister_class(only)
 
     failed = {name: result for name, result in results.items() if result[0] != result[1]}
