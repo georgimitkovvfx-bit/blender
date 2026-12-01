@@ -382,6 +382,11 @@ bool Engine::pick(const pxr::GfMatrix4d &view,
   return true;
 }
 
+void Engine::set_viewport_aovs(Vector<std::pair<std::string, pxr::TfToken>> aovs)
+{
+  viewport_aovs_ = std::move(aovs);
+}
+
 bool Engine::pick_ids_enable()
 {
   if (pick_task_delegate_) {

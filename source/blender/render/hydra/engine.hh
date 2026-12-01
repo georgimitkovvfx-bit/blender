@@ -62,6 +62,9 @@ class Engine {
   pxr::HdRetainedSceneIndexRefPtr task_scene_index_;
   std::unique_ptr<RenderTaskDelegate> render_task_delegate_;
   std::unique_ptr<LightTasksDelegate> light_tasks_delegate_;
+  /* USDNODES: the viewport's AOVs written into the viewport compositor's pass textures, by pass name
+   * (USD Nodes plan 33 > E2; #ViewportEngine). */
+  Vector<std::pair<std::string, pxr::TfToken>> viewport_aovs_;
   /* USDNODES: Storm's pick task (plan 29 › C); null for other render delegates. */
   std::unique_ptr<PickTaskDelegate> pick_task_delegate_;
   /* USDNODES: Storm's selection highlight (plan 29 › C): the task runs while a stage has selected
@@ -148,6 +151,8 @@ class Engine {
    * instance in its plan 28 › C3), far too much to pay in every viewport of a huge scene. Off until
    * something picks. True when the ids are being rendered already (a pick can be answered). */
   bool pick_ids_enable();
+  /* USDNODES: the AOVs a viewport writes into the viewport compositor's passes: (pass name, AOV). */
+  void set_viewport_aovs(Vector<std::pair<std::string, pxr::TfToken>> aovs);
 
  protected:
   bool pick_ids_ = false;

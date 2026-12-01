@@ -432,6 +432,36 @@ static PyObject *engine_render_setting_descriptors_func(PyObject * /*self*/, PyO
 
 /* USDNODES: the render tags drawn and picked — USD's purposes: "geometry" (default), "render",
  * "proxy", "guide" (plan 29 › H). */
+/* USDNODES: the AOVs a viewport writes into the viewport compositor's passes: a dict of pass name
+ * -> AOV name (USD Nodes plan 33 > E2, feature "viewport_aovs"). */
+static PyObject *engine_viewport_aovs_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine, *pyaovs;
+  if (!PyArg_ParseTuple(args, "OO!:engine_viewport_aovs", &pyengine, &PyDict_Type, &pyaovs)) {
+    return nullptr;
+  }
+  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  if (engine == nullptr) {
+    Py_RETURN_NONE;
+  }
+  Vector<std::pair<std::string, pxr::TfToken>> aovs;
+  PyObject *pykey, *pyvalue;
+  Py_ssize_t pos = 0;
+  while (PyDict_Next(pyaovs, &pos, &pykey, &pyvalue)) {
+    const char *name = PyUnicode_AsUTF8(pykey);
+    const char *aov = PyUnicode_Check(pyvalue) ? PyUnicode_AsUTF8(pyvalue) : nullptr;
+    if (name == nullptr || aov == nullptr) {
+      if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_TypeError, "engine_viewport_aovs: {pass name: AOV name} strings");
+      }
+      return nullptr;
+    }
+    aovs.append({name, pxr::TfToken(aov)});
+  }
+  engine->set_viewport_aovs(std::move(aovs));
+  Py_RETURN_NONE;
+}
+
 static PyObject *engine_set_render_tags_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pyengine, *pytags;
@@ -585,6 +615,7 @@ static PyMethodDef methods[] = {
     {"engine_set_repr", engine_set_repr_func, METH_VARARGS, ""},         /* USDNODES */
     {"engine_headlight", engine_headlight_func, METH_VARARGS, ""},       /* USDNODES */
     {"engine_set_render_tags", engine_set_render_tags_func, METH_VARARGS, ""}, /* USDNODES */
+    {"engine_viewport_aovs", engine_viewport_aovs_func, METH_VARARGS, ""},
     {"engine_render_setting_descriptors",
      engine_render_setting_descriptors_func,
      METH_VARARGS,
@@ -639,7 +670,8 @@ PyObject *BPyInit_hydra()
                            "render_job",
                            "usd_render_node",
                            "render_job_effects",
-                           "render_job_output"}) {
+                           "render_job_output",
+                           "viewport_aovs"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
