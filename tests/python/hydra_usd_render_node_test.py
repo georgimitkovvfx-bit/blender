@@ -56,6 +56,7 @@ def main():
     scene.view_layers[0].name = "beauty"
     scene.view_layers.new("hero")
     scene.render.image_settings.file_format = "PNG"
+    scene.view_settings.view_transform = "Standard"  # colours compared as written (AgX would whiten cyan)
     folder = tempfile.mkdtemp()
 
     comp = bpy.data.node_groups.new("USD Comp", "CompositorNodeTree")
@@ -78,6 +79,39 @@ def main():
     node["usdnodes_view_layer"] = "beauty"
     comp.links.new(node.outputs["Image"], output.inputs[0])
     results["another view layer"] = (composite(scene, folder), (1, 0, 0))
+
+    # A cached frame (plan 33 > D4): the node reads its view layer's passes from a multilayer image instead.
+    import OpenImageIO as oiio
+
+    cache = os.path.join(folder, "cached.exr")
+    names = ["beauty.Combined.R", "beauty.Combined.G", "beauty.Combined.B", "beauty.Combined.A",
+             "hero.Combined.R", "hero.Combined.G", "hero.Combined.B", "hero.Combined.A",
+             "hero.spec.R", "hero.spec.G", "hero.spec.B"]
+    pixels = np.zeros((8, 8, len(names)), np.float32)
+    pixels[..., 0:4] = (1, 1, 0, 1)   # beauty: yellow
+    pixels[..., 4:8] = (0, 1, 1, 1)   # hero: cyan
+    pixels[..., 8:11] = (1, 0, 1)     # hero spec: magenta
+    spec = oiio.ImageSpec(8, 8, len(names), "float")
+    spec.channelnames = tuple(names)
+    out = oiio.ImageOutput.create(cache)
+    out.open(cache, spec)
+    out.write_image(pixels)
+    out.close()
+    node["usdnodes_image"] = bpy.data.images.load(cache)
+    node["usdnodes_view_layer"] = "hero"
+    node.update()
+    comp.links.clear()
+    comp.links.new(node.outputs["Image"], output.inputs[0])
+    results["a cached frame's beauty"] = (composite(scene, folder), (0, 1, 1))
+    comp.links.clear()
+    comp.links.new(node.outputs["spec"], output.inputs[0])
+    results["a cached frame's pass"] = (composite(scene, folder), (1, 0, 1))
+    node["usdnodes_view_layer"] = "beauty"
+    comp.links.clear()
+    comp.links.new(node.outputs["Image"], output.inputs[0])
+    results["a cached frame's other layer"] = (composite(scene, folder), (1, 1, 0))
+    del node["usdnodes_image"]
+    results["without it: the render again"] = (composite(scene, folder), (1, 0, 0))
 
     scene.compositor_effects.remove(effect)
     bpy.utils.unregister_class(PassEngine)
