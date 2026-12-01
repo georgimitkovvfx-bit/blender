@@ -299,6 +299,24 @@ static void view3d_exit(wmWindowManager * /*wm*/, ScrArea *area)
   ED_view3d_local_stats_free(v3d);
 }
 
+/* Rendered is heavy: a loaded or duplicated viewport shows Solid. USDNODES: a viewport drawn by its own engine (USD
+ * mode, plan 29 > H) stays drawn by it — its look (#View3DShading.render_engine_shading) goes from Rendered to Solid
+ * instead; setting the type to Solid left it naming its engine while Blender drew it, until USD mode was turned off and
+ * on again. */
+static void view3d_shading_not_rendered(View3DShading &shading)
+{
+  if (shading.type != OB_RENDER) {
+    return;
+  }
+  if (shading.render_engine[0] == '\0') {
+    shading.type = OB_SOLID;
+    return;
+  }
+  if (ELEM(shading.render_engine_shading, eDrawType(0), OB_RENDER)) {
+    shading.render_engine_shading = OB_SOLID;
+  }
+}
+
 static SpaceLink *view3d_duplicate(SpaceLink *sl)
 {
   View3D *v3do = reinterpret_cast<View3D *>(sl);
@@ -315,9 +333,7 @@ static SpaceLink *view3d_duplicate(SpaceLink *sl)
   v3dn->local_collections_uid = 0;
   v3dn->flag &= ~(V3D_LOCAL_COLLECTIONS | V3D_XR_SESSION_MIRROR);
 
-  if (v3dn->shading.type == OB_RENDER) {
-    v3dn->shading.type = OB_SOLID;
-  }
+  view3d_shading_not_rendered(v3dn->shading);
 
   if (v3dn->shading.prop) {
     v3dn->shading.prop = IDP_CopyProperty(v3do->shading.prop);
@@ -1636,9 +1652,7 @@ static void view3d_space_blend_read_data(BlendDataReader *reader, SpaceLink *sl)
   BLO_read_struct(reader, RegionView3D, &v3d->localvd);
 
   /* render can be quite heavy, set to solid on load */
-  if (v3d->shading.type == OB_RENDER) {
-    v3d->shading.type = OB_SOLID;
-  }
+  view3d_shading_not_rendered(v3d->shading);
   v3d->shading.prev_type = OB_SOLID;
 
   BKE_screen_view3d_shading_blend_read_data(reader, &v3d->shading);
