@@ -147,6 +147,17 @@ def main():
     results["compositing: the scene's (off)"] = (written_colour(), (0, 0, 1))
     results["compositing: on for the job"] = (written_colour(compositing="ON"), (0, 1, 0))
     results["the scene's Compositing untouched"] = (scene.render.use_compositing, False)
+
+    # A job's own effects (plan 33 > D2): its node group composites instead of the scene's effects.
+    own = bpy.data.node_groups.new("Job Own Comp", "CompositorNodeTree")
+    own.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    red = own.nodes.new("CompositorNodeRGB")
+    red.outputs[0].default_value = (1.0, 0.0, 0.0, 1.0)
+    own.links.new(red.outputs[0], own.nodes.new("NodeGroupOutput").inputs[0])
+    results["a job's own effects"] = (written_colour(compositing="ON", effects="Job Own Comp"), (1, 0, 0))
+    results["the scene's effects untouched"] = ([e.node_group.name for e in scene.compositor_effects],
+                                                ["Job Comp"])
+    results["the next render: the scene's effects"] = (written_colour(compositing="ON"), (0, 1, 0))
     scene.compositor_effects.remove(effect)
 
     # The next plain render is the scene's own again (Workbench: fast, no window).

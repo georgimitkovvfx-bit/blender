@@ -370,8 +370,16 @@ struct RenderJobOverride {
            !write_output || compositing != -1;
   }
 };
-/** Every following render of `re` uses `job` (copied); nullptr returns to the scene's settings. */
+/** Every following render of `re` uses `job` (copied); nullptr returns to the scene's settings (and
+ * frees the job's effects). */
 void RE_SetJobOverride(struct Render *re, const RenderJobOverride *job);
+/**
+ * USDNODES: the compositor node groups a render job composites with instead of the scene's effects
+ * (in order, each a Layered Compositor effect; USD Nodes plan 33 > D2). On the main thread: they are
+ * copied (localized) here, so the render's thread never reads node groups being edited; freed with
+ * the job.
+ */
+void RE_SetJobEffects(struct Render *re, blender::Span<struct bNodeTree *> node_groups);
 /**
  * Per render, there's one persistent view-plane. Parts will set their own view-planes.
  *

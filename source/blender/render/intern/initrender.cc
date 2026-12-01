@@ -19,6 +19,9 @@
 #include "DNA_scene_types.h"
 
 #include "BKE_camera.h"
+#include "BKE_node.hh"
+
+#include "MEM_guardedalloc.h"
 
 /* this module */
 #include "RE_pipeline.h"
@@ -34,9 +37,29 @@ Object *RE_GetCamera(Render *re)
   return BKE_camera_multiview_render(*re->main, re->scene, camera, re->viewname);
 }
 
+static void render_job_effects_free(Render *re)
+{
+  for (bNodeTree *node_group : re->job_effects) {
+    bke::node_tree_free_tree(*node_group);
+    MEM_delete(node_group);
+  }
+  re->job_effects.clear();
+}
+
 void RE_SetJobOverride(Render *re, const RenderJobOverride *job)
 {
   re->job_override = job ? *job : RenderJobOverride();
+  if (job == nullptr) {
+    render_job_effects_free(re);
+  }
+}
+
+void RE_SetJobEffects(Render *re, Span<bNodeTree *> node_groups)
+{
+  render_job_effects_free(re);
+  for (bNodeTree *node_group : node_groups) {
+    re->job_effects.append(bke::node_tree_localize(node_group, std::nullopt));
+  }
 }
 
 void RE_SetOverrideCamera(Render *re, Object *cam_ob)

@@ -239,6 +239,23 @@ static Object *render_job_camera_get(wmOperator *op, Main *bmain, Object *fallba
   return (ob && ob->type == OB_CAMERA) ? ob : fallback;
 }
 
+/* USDNODES: the operator's `effects` (compositor node groups by name, comma separated) as the job's
+ * own effects (USD Nodes plan 33 > D2). */
+static void render_job_effects_set(wmOperator *op, Main *bmain, Render *re)
+{
+  Vector<bNodeTree *> node_groups;
+  for (const std::string &name : render_job_list_split(RNA_string_get(op->ptr, "effects"))) {
+    bNodeTree *node_group = reinterpret_cast<bNodeTree *>(
+        BKE_libblock_find_name(bmain, ID_NT, name.c_str(), std::nullopt));
+    if (node_group && node_group->type == NTREE_COMPOSIT) {
+      node_groups.append(node_group);
+    }
+  }
+  if (!node_groups.is_empty()) {
+    RE_SetJobEffects(re, node_groups);
+  }
+}
+
 /* The engine a render uses: the operator's, else the scene's. */
 static RenderEngineType *render_job_engine_find(wmOperator *op, const Scene *scene)
 {
@@ -315,6 +332,7 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
   {
     const RenderJobOverride job = render_job_override_get(op);
     RE_SetJobOverride(re, job.is_set() ? &job : nullptr);
+    render_job_effects_set(op, mainp, re);
   }
 
   G.is_break = false;
@@ -1071,6 +1089,7 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
   {
     const RenderJobOverride job = render_job_override_get(op);
     RE_SetJobOverride(re, job.is_set() ? &job : nullptr);
+    render_job_effects_set(op, bmain, re);
   }
   RE_display_init(re);
   RE_display_ensure_gpu_context(re);
@@ -1216,6 +1235,14 @@ void RENDER_OT_render(wmOperatorType *ot)
                       -1,
                       "Compositing",
                       "Whether this render composites (instead of the scene's setting)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_string(ot->srna,
+                        "effects",
+                        nullptr,
+                        0,
+                        "Effects",
+                        "Compositor node groups the render composites with instead of the scene's effects, "
+                        "separated by commas");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
   prop = RNA_def_string(ot->srna,
                         "view_layers",

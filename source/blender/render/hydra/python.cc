@@ -637,7 +637,8 @@ PyObject *BPyInit_hydra()
                            "render_setting_descriptors",
                            "viewport_only_engines",
                            "render_job",
-                           "usd_render_node"}) {
+                           "usd_render_node",
+                           "render_job_effects"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
