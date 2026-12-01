@@ -154,6 +154,8 @@ struct Render : public BaseRender {
   RenderData r = {};
   char single_view_layer[MAX_NAME] = "";
   struct Object *camera_override = nullptr;
+  /** USDNODES: the render job's own settings (#RE_SetJobOverride, USD Nodes plan 33 > C). */
+  RenderJobOverride job_override;
 
   render::TilesHighlight tile_highlight;
 

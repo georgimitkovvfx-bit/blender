@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# USDNODES: render jobs with their own engine and resolution (`render.render(engine=…, resolution=…)`, feature
+# "render_job"; USD Nodes plan 33 > C, ADR 0090): the scene's render settings are neither used nor changed, a
+# viewport-only engine renders, its passes are in the result, and the next plain render is the scene's own again.
+# Run: blender --factory-startup -b --python tests/python/hydra_render_job_test.py
+
+import os
+import sys
+import tempfile
+
+import bpy
+import _bpy_hydra
+import numpy as np
+
+RENDERED = []
+FRAMES = []
+
+
+class JobEngine(bpy.types.RenderEngine):
+    bl_idname = "USDNODES_RENDER_JOB_TEST"
+    bl_label = "Render Job Test"
+    bl_use_viewport_only = True
+    bl_use_postprocess = True
+
+    def update_render_passes(self, scene=None, renderlayer=None):
+        self.register_pass(scene, renderlayer, "Combined", 4, "RGBA", "COLOR")
+        self.register_pass(scene, renderlayer, "spec", 3, "RGB", "COLOR")
+
+    def render(self, depsgraph):
+        camera = self.camera_override.name if self.camera_override else None
+        RENDERED.append((self.bl_idname, self.resolution_x, self.resolution_y, camera))
+        FRAMES.append((depsgraph.scene.frame_current, depsgraph.view_layer.name))
+        result = self.begin_result(0, 0, self.resolution_x, self.resolution_y)
+        for render_pass in result.layers[0].passes:
+            colour = (1.0, 1.0, 0.0, 1.0)[:render_pass.channels] if render_pass.name == "spec" else \
+                (0.0, 0.0, 1.0, 1.0)[:render_pass.channels]
+            render_pass.rect = np.tile(np.array(colour, np.float32), (self.resolution_x * self.resolution_y, 1))
+        self.end_result(result)
+
+
+class StormJobEngine(bpy.types.HydraRenderEngine):
+    bl_idname = "USDNODES_RENDER_JOB_STORM_TEST"
+    bl_label = "Render Job Storm Test"
+    bl_use_viewport_only = True
+    bl_use_gpu_context = True
+    bl_delegate_id = "HdStormRendererPlugin"
+
+    def get_render_settings(self, engine_type):
+        return {"aovToken:Combined": "color"}
+
+
+def written_size(path):
+    image = bpy.data.images.load(path)
+    size = tuple(image.size)
+    bpy.data.images.remove(image)
+    return size
+
+
+def main():
+    results = {"feature": ("render_job" in _bpy_hydra.features, True)}
+    bpy.utils.register_class(JobEngine)
+    bpy.utils.register_class(StormJobEngine)
+    scene = bpy.context.scene
+    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 64, 64, 50
+    scene.render.use_border = True  # a job renders without the scene's border
+    scene.render.border_min_x, scene.render.border_max_x = 0.0, 0.5
+    scene.render.image_settings.file_format = "PNG"
+    folder = tempfile.mkdtemp()
+
+    # A job: its engine (viewport-only), resolution and camera; the scene's settings untouched.
+    job_camera = bpy.data.objects.new("JobCam", bpy.data.cameras.new("JobCam"))
+    scene.collection.objects.link(job_camera)
+    scene_camera = scene.camera
+    scene.render.filepath = os.path.join(folder, "job.png")
+    bpy.ops.render.render(write_still=True, engine=JobEngine.bl_idname, resolution=(40, 20), camera="JobCam")
+    results["the job's engine, size and camera"] = (list(RENDERED), [(JobEngine.bl_idname, 40, 20, "JobCam")])
+    results["the scene's camera untouched"] = (scene.camera, scene_camera)
+    results["written at the job's size"] = (written_size(scene.render.filepath), (40, 20))
+    results["the scene's engine untouched"] = (scene.render.engine, "BLENDER_EEVEE")
+    results["the scene's resolution untouched"] = (
+        (scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage), (64, 64, 50))
+
+    # Its own passes reach the compositor through the result (the scene's Render Layers node lists the scene
+    # engine's passes, plan 33 > spike: a job's passes come through our own compositor node later).
+    scene.render.image_settings.media_type = "MULTI_LAYER_IMAGE"
+    scene.render.filepath = os.path.join(folder, "job.exr")
+    bpy.ops.render.render(write_still=True, engine=JobEngine.bl_idname, resolution=(40, 20))
+    import OpenImageIO as oiio
+    image, names, index = oiio.ImageInput.open(scene.render.filepath), set(), 0
+    while image.seek_subimage(index, 0):
+        names |= {c.rsplit(".", 1)[0].split(".", 1)[-1] for c in image.spec().channelnames}
+        index += 1
+    results["the job engine's passes in the result"] = ("spec" in names, True)
+
+    # An animation over a frame list, on the job's view layers only (plan 33 > C3): a shot's frames, its passes.
+    scene.view_layers[0].name = "beauty"
+    scene.view_layers.new("hero")
+    scene.render.image_settings.media_type = "IMAGE"
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.filepath = os.path.join(folder, "anim_")
+    frame_before = scene.frame_current
+    FRAMES.clear()
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="3,5-6",
+                          view_layers="hero")
+    results["the job's frames, on its view layers"] = (list(FRAMES), [(3, "hero"), (5, "hero"), (6, "hero")])
+    results["the scene's frame back"] = (scene.frame_current, frame_before)
+    FRAMES.clear()
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="2",
+                          view_layers="beauty, hero")
+    results["several view layers"] = (sorted(FRAMES), [(2, "beauty"), (2, "hero")])
+    results["an animation writes the scene's output"] = (sorted(os.listdir(folder))[:2], ["anim_0002.png",
+                                                                                         "anim_0003.png"])
+    for name in os.listdir(folder):
+        if name.startswith("anim_"):
+            os.remove(os.path.join(folder, name))
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="4",
+                          write_output=False)
+    results["a job without output writes nothing"] = ([n for n in os.listdir(folder) if n.startswith("anim_")], [])
+
+    # The next plain render is the scene's own again (Workbench: fast, no window).
+    RENDERED.clear()
+    scene.render.engine = "BLENDER_WORKBENCH"
+    scene.render.use_border = False
+    scene.render.image_settings.media_type = "IMAGE"
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.filepath = os.path.join(folder, "plain.png")
+    bpy.ops.render.render(write_still=True)
+    results["a plain render after: the scene's engine"] = (list(RENDERED), [])
+    results["a plain render after: the scene's size"] = (written_size(scene.render.filepath), (32, 32))
+
+    # Blender's Hydra engine renders at the job's size too (it read the scene's before).
+    scene.render.filepath = os.path.join(folder, "storm.png")
+    bpy.ops.render.render(write_still=True, engine=StormJobEngine.bl_idname, resolution=(48, 24))
+    results["Hydra at the job's size"] = (written_size(scene.render.filepath), (48, 24))
+
+    bpy.utils.unregister_class(StormJobEngine)
+    bpy.utils.unregister_class(JobEngine)
+    failed = {name: result for name, result in results.items() if result[0] != result[1]}
+    for name, (got, wanted) in results.items():
+        print("FAIL" if name in failed else "PASS", name, "-", got if name not in failed else f"{got} (wanted {wanted})")
+    if failed:
+        sys.exit(1)
+    print("hydra_render_job_test: OK")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)

@@ -151,6 +151,10 @@ void render_result_free_gpu_texture_caches(struct RenderResult *rr);
         if ((iter_->flag & VIEW_LAYER_RENDER) == 0) { \
           continue; \
         } \
+        /* USDNODES: a render job's own view layers (USD Nodes plan 33 > C3). */ \
+        if (!(re_)->job_override.wants_view_layer(iter_->name)) { \
+          continue; \
+        } \
       }
 
 #define FOREACH_VIEW_LAYER_TO_RENDER_END \

@@ -1890,6 +1890,23 @@ static bool render_init_from_main(Render *re,
   int winx, winy;
   rcti disprect;
 
+  /* USDNODES: a render job's own engine and resolution, without a border (USD Nodes plan 33 > C):
+   * the render data the pipeline copies is the scene's with them. */
+  RenderData job_rd;
+  if (re->job_override.is_set()) {
+    job_rd = dna::shallow_copy(*rd);
+    if (re->job_override.engine[0]) {
+      STRNCPY(job_rd.engine, re->job_override.engine);
+    }
+    if (re->job_override.resolution[0] > 0) {
+      job_rd.xsch = re->job_override.resolution[0];
+      job_rd.ysch = re->job_override.resolution[1];
+      job_rd.size = 100;
+    }
+    job_rd.mode &= ~R_BORDER;
+    rd = &job_rd;
+  }
+
   /* Reset the runtime flags before rendering, but only if this init is not an inter-animation
    * init, since some flags needs to be kept across the entire animation. */
   if (!anim) {
@@ -1903,8 +1920,9 @@ static bool render_init_from_main(Render *re,
   BKE_render_resolution(rd, false, &winx, &winy);
 
   /* We always render smaller part, inserting it in larger image is compositor business,
-   * it uses 'disprect' for it. */
-  if (scene->r.mode & R_BORDER) {
+   * it uses 'disprect' for it. USDNODES: the render data's border (the scene's, or none for a
+   * render job). */
+  if (rd->mode & R_BORDER) {
     disprect.xmin = rd->border.xmin * winx;
     disprect.xmax = rd->border.xmax * winx;
 
@@ -1945,7 +1963,7 @@ static bool render_init_from_main(Render *re,
     BLI_rw_mutex_unlock(&re->resultmutex);
   }
 
-  RE_InitState(re, nullptr, &scene->r, &scene->view_layers, single_layer, winx, winy, &disprect);
+  RE_InitState(re, nullptr, rd, &scene->view_layers, single_layer, winx, winy, &disprect);
   if (!re->ok) { /* if an error was printed, abort */
     return false;
   }
@@ -2455,7 +2473,8 @@ void RE_RenderAnim(Render *re,
   const bool is_movie = BKE_imtype_is_movie(image_format.imtype);
   const bool is_multiview_name = ((rd.scemode & R_MULTIVIEW) != 0 &&
                                   (image_format.views_format == R_IMF_VIEWS_INDIVIDUAL));
-  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT);
+  /* USDNODES: a render job may write nothing (USD Nodes plan 33 > C3). */
+  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT) && re->job_override.write_output;
 
   /* Disable file writing if postprocessing is also disabled or if it's explicitly disabled by the
    * user. */
@@ -2541,7 +2560,10 @@ void RE_RenderAnim(Render *re,
     /* Only border now, TODO(ton): camera lens. */
     render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, true, false);
 
-    if (nfra != scene->r.cfra) {
+    /* USDNODES: a render job's frame list instead of every `tfra`-th frame (USD Nodes plan 33 > C3). */
+    if (!re->job_override.frames.is_empty() ? !re->job_override.wants_frame(scene->r.cfra) :
+                                              nfra != scene->r.cfra)
+    {
       /* Skip this frame, but could update for physics and particles system. */
       continue;
     }

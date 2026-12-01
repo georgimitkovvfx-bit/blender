@@ -12,6 +12,10 @@
 #include "DNA_listBase.h"
 #include "DNA_vec_types.h"
 
+#include <string>
+
+#include "BLI_vector.hh"
+
 class GHOST_IContext;
 
 namespace blender {
@@ -331,6 +335,40 @@ void RE_InitState(struct Render *re,
  */
 struct Object *RE_GetCamera(struct Render *re);
 void RE_SetOverrideCamera(struct Render *re, struct Object *cam_ob);
+
+/**
+ * USDNODES: a render job's own settings, used instead of the scene's (USD Nodes plan 33 > C,
+ * ADR 0090): the add-on's Render node renders the graph's USD render settings with its engine
+ * without writing them into `scene->r`. Empty / zero fields keep the scene's.
+ */
+struct RenderJobOverride {
+  /** A render engine's idname: a viewport-only one too (#RE_USE_VIEWPORT_ONLY). */
+  char engine[64] = "";
+  /** Pixels, the scene's resolution percentage not applied; 0 keeps the scene's. */
+  int resolution[2] = {0, 0};
+  /** An animation's frames, in order (a shot's own range, USD Nodes plan 33 > C3); empty: every
+   * frame of the range. */
+  blender::Vector<int> frames;
+  /** False: an animation writes no output files (the job shows its frames itself). */
+  bool write_output = true;
+  /** The view layers rendered (the job's passes); empty: the scene's. */
+  blender::Vector<std::string> view_layers;
+  bool wants_view_layer(const char *name) const
+  {
+    return view_layers.is_empty() || view_layers.contains(name);
+  }
+  bool wants_frame(const int frame) const
+  {
+    return frames.is_empty() || frames.contains(frame);
+  }
+  bool is_set() const
+  {
+    return engine[0] != '\0' || resolution[0] > 0 || !frames.is_empty() || !view_layers.is_empty() ||
+           !write_output;
+  }
+};
+/** Every following render of `re` uses `job` (copied); nullptr returns to the scene's settings. */
+void RE_SetJobOverride(struct Render *re, const RenderJobOverride *job);
 /**
  * Per render, there's one persistent view-plane. Parts will set their own view-planes.
  *

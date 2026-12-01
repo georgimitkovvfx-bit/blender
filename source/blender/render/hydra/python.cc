@@ -635,7 +635,8 @@ PyObject *BPyInit_hydra()
                            "render_setting_vectors",
                            "engine_create_settings",
                            "render_setting_descriptors",
-                           "viewport_only_engines"}) {
+                           "viewport_only_engines",
+                           "render_job"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
