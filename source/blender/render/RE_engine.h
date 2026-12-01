@@ -56,6 +56,9 @@ enum RenderEngineTypeFlag {
   /** The `view_draw` callback writes depth to the active viewport framebuffer.
    * This depth information should be used instead of doing our own depth pass. */
   RE_WRITE_VIEWPORT_DEPTH = (1 << 11),
+  /** USDNODES: a viewport renderer only (a 3D viewport's own engine), not offered as the scene's
+   * render engine (USD Nodes plan 33 > A, ADR 0090). */
+  RE_USE_VIEWPORT_ONLY = (1 << 12),
 };
 
 /** #RenderEngine.flag */

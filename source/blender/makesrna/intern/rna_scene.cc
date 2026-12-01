@@ -1902,7 +1902,7 @@ static void rna_RenderSettings_engine_set(PointerRNA *ptr, int value)
 }
 
 static const EnumPropertyItem *rna_RenderSettings_engine_itemf(bContext * /*C*/,
-                                                               PointerRNA * /*ptr*/,
+                                                               PointerRNA *ptr,
                                                                PropertyRNA * /*prop*/,
                                                                bool *r_free)
 {
@@ -1910,8 +1910,14 @@ static const EnumPropertyItem *rna_RenderSettings_engine_itemf(bContext * /*C*/,
   EnumPropertyItem *item = nullptr;
   EnumPropertyItem tmp = {0, "", 0, "", ""};
   int a = 0, totitem = 0;
+  const RenderData *rd = ptr ? static_cast<const RenderData *>(ptr->data) : nullptr;
 
   for (type = R_engines.first(); type; type = type->next, a++) {
+    /* USDNODES: a viewport-only engine is no scene engine, unless this scene already uses it (a
+     * file from before keeps its engine; USD Nodes plan 33 > A). */
+    if ((type->flag & RE_USE_VIEWPORT_ONLY) && !(rd && STREQ(rd->engine, type->idname))) {
+      continue;
+    }
     tmp.value = a;
     tmp.identifier = type->idname;
     tmp.name = type->name;
