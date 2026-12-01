@@ -56,6 +56,23 @@ class StormJobEngine(bpy.types.HydraRenderEngine):
         return {"aovToken:Combined": "color"}
 
 
+class FailingAfterSyncEngine(StormJobEngine):
+    """Its second render's update fails before the sync (USD Nodes plan 33 > G, the user's crash: a Live render after
+    the stage it held had ended). Blender still calls render: it must not crash — not on an engine that never synced,
+    nor on a kept (persistent) one whose previous render's depsgraph is freed."""
+    bl_idname = "USDNODES_RJ_FAIL_TEST"
+    bl_label = "Render Job Failing Kept Test"
+    calls = 0
+
+    def update(self, data, depsgraph):
+        FailingAfterSyncEngine.calls += 1
+        if FailingAfterSyncEngine.calls > 1:
+            # As USD Nodes' engine did: the renderer made, then an error before its sync.
+            self.engine_ptr = self.engine_ptr or _bpy_hydra.engine_create(self, "FINAL", self.bl_delegate_id)
+            raise RuntimeError("the second update fails before syncing")
+        super().update(data, depsgraph)
+
+
 def written_size(path):
     image = bpy.data.images.load(path)
     size = tuple(image.size)
@@ -211,6 +228,14 @@ def main():
     scene.render.filepath = os.path.join(folder, "storm.png")
     bpy.ops.render.render(write_still=True, engine=StormJobEngine.bl_idname, resolution=(48, 24))
     results["Hydra at the job's size"] = (written_size(scene.render.filepath), (48, 24))
+
+    # An update that fails: the render goes on without a crash (a kept engine never uses a freed depsgraph).
+    bpy.utils.register_class(FailingAfterSyncEngine)
+    bpy.ops.render.render(engine=FailingAfterSyncEngine.bl_idname, resolution=(8, 8), persistent=True)
+    bpy.ops.render.render(engine=FailingAfterSyncEngine.bl_idname, resolution=(8, 8), persistent=True)
+    results["a render whose update failed: no crash"] = (FailingAfterSyncEngine.calls > 1, True)
+    _bpy_hydra.render_job_free(scene)
+    bpy.utils.unregister_class(FailingAfterSyncEngine)
 
     bpy.utils.unregister_class(StormJobEngine)
     bpy.utils.unregister_class(JobEngine)
