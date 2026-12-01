@@ -11,21 +11,37 @@
  * A final render (F12, an animation, a bake: no 3D view) syncs on the render job's thread while the main thread may
  * edit the viewport's layer, and USD recomposes a stage under its reader when its layer is edited: it reads
  * `usdnodes_proxy_layer_render` instead, a layer the add-on fills on the render's thread only (USD Nodes plan 29 › F2,
- * one layer per thread). */
+ * one layer per thread).
+ *
+ * Light linking (USD Nodes plan 34 › D3): a proxy is an empty, so Blender's Light Linking reaches it as an object —
+ * its evaluated empty has receiver / blocker light sets. Every Cycles object the proxy's prims become (named by their
+ * prim path, `/proxies/<placement>/…`) takes the sets of the empty its placement names in its customData
+ * (`usdnodes_object`), after each sync. Placements the add-on writes instanceable share prototypes across proxies
+ * and keep the default sets: the add-on writes linked proxies not instanceable. */
 
 #include "blender/sync.h"
 
 #ifdef WITH_CYCLES_USD_STAGE
 
+#  include "blender/light_linking.h"
 #  include "hydra/stage_scene.h"
+
+#  include "scene/object.h"
+#  include "scene/scene.h"
 
 #  include "util/log.h"
 #  include "util/unique_ptr.h"
 
 #  include "BKE_idprop.hh"
+#  include "BKE_lib_id.hh"
+#  include "DEG_depsgraph_query.hh"
+#  include "DNA_object_types.h"
 #  include "DNA_scene_types.h"
 
+#  include <unordered_map>
+
 #  include <pxr/usd/sdf/layer.h>
+#  include <pxr/usd/usd/prim.h>
 #  include <pxr/usd/usd/stage.h>
 
 CCL_NAMESPACE_BEGIN
@@ -58,7 +74,61 @@ static std::string proxy_layer_identifier(const blender::Scene &b_scene, const b
   return identifier;
 }
 
-void BlenderSync::sync_usd_stage(const blender::Scene &b_scene, const float frame, const bool final_render)
+/* The empty a placement (`/proxies/<name>`) stands for, evaluated; null when the layer does not name one. */
+static const blender::Object *placement_empty(blender::Depsgraph &b_depsgraph,
+                                              const PXR_NS::UsdStageRefPtr &stage,
+                                              const PXR_NS::SdfPath &placement)
+{
+  const PXR_NS::UsdPrim prim = stage->GetPrimAtPath(placement);
+  const PXR_NS::VtValue name = prim ? prim.GetCustomDataByKey(PXR_NS::TfToken("usdnodes_object")) :
+                                      PXR_NS::VtValue();
+  if (!name.IsHolding<std::string>()) {
+    return nullptr;
+  }
+  blender::Main *bmain = DEG_get_bmain(&b_depsgraph);
+  blender::ID *id = blender::BKE_libblock_find_name(
+      bmain, blender::ID_OB, name.UncheckedGet<std::string>().c_str());
+  return id ? DEG_get_evaluated(&b_depsgraph, reinterpret_cast<blender::Object *>(id)) : nullptr;
+}
+
+/* Each object of a proxy takes its empty's light and shadow sets (Blender's Light Linking of the empty). */
+static void apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
+                                    const PXR_NS::UsdStageRefPtr &stage,
+                                    Scene *scene)
+{
+  const std::string root = "/proxies/";
+  std::unordered_map<std::string, std::pair<uint, uint>> sets;
+  for (Object *object : scene->objects) {
+    const std::string &name = object->name.string();
+    if (name.compare(0, root.size(), root) != 0) {
+      continue;
+    }
+    const std::string placement = name.substr(0, name.find('/', root.size()));
+    auto found = sets.find(placement);
+    if (found == sets.end()) {
+      const blender::Object *empty = placement_empty(
+          b_depsgraph, stage, PXR_NS::SdfPath(placement));
+      const std::pair<uint, uint> empty_sets = empty ?
+                                                   std::pair<uint, uint>(
+                                                       BlenderLightLink::get_receiver_light_set(
+                                                           nullptr, *empty),
+                                                       BlenderLightLink::get_blocker_shadow_set(
+                                                           nullptr, *empty)) :
+                                                   std::pair<uint, uint>(0, 0);
+      found = sets.emplace(placement, empty_sets).first;
+    }
+    object->set_receiver_light_set(found->second.first);
+    object->set_blocker_shadow_set(found->second.second);
+    if (object->is_modified()) {
+      object->tag_update(scene);
+    }
+  }
+}
+
+void BlenderSync::sync_usd_stage(blender::Depsgraph &b_depsgraph,
+                                 const blender::Scene &b_scene,
+                                 const float frame,
+                                 const bool final_render)
 {
   const std::string identifier = session_ ? proxy_layer_identifier(b_scene, final_render) : "";
   LOG_DEBUG << "USD proxies: session " << (session_ ? "set" : "missing") << ", layer '" << identifier << "'";
@@ -80,6 +150,7 @@ void BlenderSync::sync_usd_stage(const blender::Scene &b_scene, const float fram
   }
   const size_t objects_before = scene->objects.size();
   usd_stage_->stage_scene->sync(frame);
+  apply_proxy_light_links(b_depsgraph, usd_stage_->stage_scene->stage(), scene);
   LOG_DEBUG << "USD proxies: synced " << identifier << " at frame " << frame << ", scene objects "
            << objects_before << " -> " << scene->objects.size() << ", geometry " << scene->geometry.size();
 }
