@@ -59,6 +59,8 @@ set(INC
   ../../makesrna
   ../../io/usd
   ../../gpu/intern
+  ../../draw
+  ../../draw/intern
   ../../python/intern
   # RNA_prototypes.hh
   ${CMAKE_BINARY_DIR}/source/blender/makesrna

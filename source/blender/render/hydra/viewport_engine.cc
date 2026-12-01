@@ -26,6 +26,9 @@
 #include "GPU_shader.hh"
 #include "GPU_texture.hh"
 
+#include "DRW_gpu_wrapper.hh"
+#include "DRW_render.hh"
+
 #include "DEG_depsgraph_query.hh"
 
 #include "RE_engine.h"
@@ -294,6 +297,11 @@ void ViewportEngine::render()
     render_task_delegate_->add_aov(pxr::HdAovTokens->instanceId);
   }
 
+  /* USDNODES: the AOVs the viewport compositor reads (USD Nodes plan 33 > E2). */
+  for (const auto &[pass_name, aov] : viewport_aovs_) {
+    render_task_delegate_->add_aov(aov);
+  }
+
   /* USDNODES: an add-on's edits of a kept stage come without a depsgraph update (no sync). */
   stages_apply_pending_updates();
 
@@ -352,6 +360,8 @@ void ViewportEngine::render()
 
   GPU_shader_unbind();
 
+  write_viewport_compositor_passes(gpu_task);
+
   if (renderer_percent_done() == 0.0f) {
     time_begin_ = BLI_time_now_seconds();
   }
@@ -371,6 +381,56 @@ void ViewportEngine::render()
   }
   else {
     notify_status(percent_done / 100.0, std::string("Time: ") + elapsed_time, "Rendering Done");
+  }
+}
+
+/* USDNODES: each AOV the viewport compositor reads into its pass texture (USD Nodes plan 33 > E2), as
+ * EEVEE fills them: Storm's AOV textures copied on the GPU, another delegate's buffers uploaded as
+ * floats (RGB as RGBA). */
+void ViewportEngine::write_viewport_compositor_passes(GPURenderTaskDelegate *gpu_task)
+{
+  for (const auto &[pass_name, aov] : viewport_aovs_) {
+    draw::TextureFromPool &pass = DRW_viewport_pass_texture_get(pass_name.c_str());
+    if (gpu_task) {
+      gpu::Texture *source = gpu_task->get_aov_texture(aov);
+      if (source == nullptr) {
+        continue;
+      }
+      pass.acquire_2d(int2(GPU_texture_width(source), GPU_texture_height(source)),
+                      GPU_texture_format(source));
+      GPU_texture_copy(pass, source);
+      continue;
+    }
+    pxr::HdRenderBuffer *buffer = render_task_delegate_->get_aov_buffer(aov);
+    if (buffer == nullptr || buffer->GetWidth() == 0 || buffer->GetHeight() == 0) {
+      continue;
+    }
+    const int width = int(buffer->GetWidth());
+    const int height = int(buffer->GetHeight());
+    const int channels = int(pxr::HdGetComponentCount(buffer->GetFormat()));
+    Vector<float> data(width * height * channels);
+    render_task_delegate_->read_aov(aov, data.data());
+    gpu::TextureFormat format = gpu::TextureFormat::SFLOAT_32;
+    Vector<float> rgba;
+    const float *pixels = data.data();
+    if (channels == 2) {
+      format = gpu::TextureFormat::SFLOAT_32_32;
+    }
+    else if (channels >= 3) {
+      format = gpu::TextureFormat::SFLOAT_32_32_32_32;
+      if (channels == 3) {
+        rgba.resize(width * height * 4);
+        for (int64_t i = 0; i < int64_t(width) * height; i++) {
+          rgba[i * 4 + 0] = data[i * 3 + 0];
+          rgba[i * 4 + 1] = data[i * 3 + 1];
+          rgba[i * 4 + 2] = data[i * 3 + 2];
+          rgba[i * 4 + 3] = 1.0f;
+        }
+        pixels = rgba.data();
+      }
+    }
+    pass.acquire_2d(int2(width, height), format);
+    GPU_texture_update(pass, GPU_DATA_FLOAT, pixels);
   }
 }
 

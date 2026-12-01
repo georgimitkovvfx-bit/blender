@@ -54,6 +54,9 @@ class ViewportEngine : public Engine {
  protected:
   const Object *camera_object() const override;
   void notify_status(float progress, const std::string &info, const std::string &status) override;
+
+ private:
+  void write_viewport_compositor_passes(GPURenderTaskDelegate *gpu_task);
 };
 
 }  // namespace blender::render::hydra
