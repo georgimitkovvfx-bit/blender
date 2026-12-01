@@ -137,6 +137,9 @@ class Engine {
     int instance_index = -1;
     /** Window depth, 0 near to 1 far. */
     float depth = 1.0f;
+    /** USDNODES: the instancers the hit is inside, outermost first: (the instancer's path in its
+     * stage, the instance's index in it) — a native instance names its instance prim. */
+    Vector<std::pair<std::string, int>> instancers;
   };
   bool pick(const pxr::GfMatrix4d &view,
             const pxr::GfMatrix4d &projection,

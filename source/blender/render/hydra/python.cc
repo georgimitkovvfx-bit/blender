@@ -557,12 +557,22 @@ static PyObject *engine_pick_func(PyObject * /*self*/, PyObject *args)
   {
     Py_RETURN_NONE;
   }
-  return Py_BuildValue("(ssifs)",
+  /* USDNODES: the instancing levels, outermost first (feature "pick_instancers"). */
+  PyObject *instancers = PyTuple_New(result.instancers.size());
+  for (const int64_t i : result.instancers.index_range()) {
+    PyTuple_SET_ITEM(instancers,
+                     i,
+                     Py_BuildValue("(si)",
+                                   result.instancers[i].first.c_str(),
+                                   result.instancers[i].second));
+  }
+  return Py_BuildValue("(ssifsN)",
                        result.key.c_str(),
                        result.path.c_str(),
                        result.instance_index,
                        result.depth,
-                       result.render_path.c_str());
+                       result.render_path.c_str(),
+                       instancers);
 }
 
 /* USDNODES: the prims of a kept stage the renderer highlights (plan 29 › C): a sequence of their
@@ -698,6 +708,7 @@ PyObject *BPyInit_hydra()
                            "viewport_engine",
                            "viewport_looks",
                            "render_tags",
+                           "pick_instancers",
                            "render_setting_vectors",
                            "engine_create_settings",
                            "render_setting_descriptors",
