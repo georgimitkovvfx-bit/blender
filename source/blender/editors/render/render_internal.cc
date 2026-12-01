@@ -145,11 +145,41 @@ static bool render_operator_has_custom_frame_range(wmOperator *render_operator)
          RNA_struct_property_is_set(render_operator->ptr, "frame_end");
 }
 
+static RenderJobOverride render_job_override_get(wmOperator *op);
+
+/* USDNODES: the non-empty, trimmed items of a comma separated list. */
+static Vector<std::string> render_job_list_split(const std::string &text)
+{
+  Vector<std::string> items;
+  size_t start = 0;
+  while (start <= text.size()) {
+    size_t end = text.find(',', start);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    std::string item = text.substr(start, end - start);
+    const size_t first = item.find_first_not_of(" \t");
+    const size_t last = item.find_last_not_of(" \t");
+    if (first != std::string::npos) {
+      items.append(item.substr(first, last - first + 1));
+    }
+    start = end + 1;
+  }
+  return items;
+}
+
 static void get_render_operator_frame_range(wmOperator *render_operator,
                                             const Scene *scene,
                                             int &frame_start,
                                             int &frame_end)
 {
+  /* USDNODES: a render job's frame list spans its own range (USD Nodes plan 33 > C3). */
+  const RenderJobOverride job = render_job_override_get(render_operator);
+  if (!job.frames.is_empty()) {
+    frame_start = *std::min_element(job.frames.begin(), job.frames.end());
+    frame_end = *std::max_element(job.frames.begin(), job.frames.end());
+    return;
+  }
   if (RNA_struct_property_is_set(render_operator->ptr, "frame_start")) {
     frame_start = RNA_int_get(render_operator->ptr, "frame_start");
   }
@@ -175,6 +205,22 @@ static RenderJobOverride render_job_override_get(wmOperator *op)
   RNA_int_get_array(op->ptr, "resolution", job.resolution);
   if (job.resolution[0] <= 0 || job.resolution[1] <= 0) {
     job.resolution[0] = job.resolution[1] = 0;
+  }
+  /* `frames`: "1001-1010,1020" (USD Nodes plan 33 > C3). */
+  for (const std::string &text : render_job_list_split(RNA_string_get(op->ptr, "frames"))) {
+    const size_t dash = text.find('-', 1); /* a leading '-' is a negative frame */
+    const int first = std::atoi(text.substr(0, dash).c_str());
+    const int last = dash == std::string::npos ? first : std::atoi(text.substr(dash + 1).c_str());
+    for (int frame = first; frame <= last; frame++) {
+      if (!job.frames.contains(frame)) {
+        job.frames.append(frame);
+      }
+    }
+  }
+  job.write_output = RNA_boolean_get(op->ptr, "write_output");
+  /* `view_layers`: "beauty,hero". */
+  for (const std::string &name : render_job_list_split(RNA_string_get(op->ptr, "view_layers"))) {
+    job.view_layers.append(name);
   }
   return job;
 }
@@ -1142,6 +1188,27 @@ void RENDER_OT_render(wmOperatorType *ot)
                            "Pixels to render instead of the scene's resolution (0: the scene's)",
                            0,
                            65536);
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_string(ot->srna,
+                        "frames",
+                        nullptr,
+                        0,
+                        "Frames",
+                        "Frames an animation renders, e.g. \"1001-1010,1020\" (instead of every frame of "
+                        "the range)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_boolean(ot->srna,
+                         "write_output",
+                         true,
+                         "Write Output",
+                         "An animation writes the scene's output files (off: only the Render Result)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_string(ot->srna,
+                        "view_layers",
+                        nullptr,
+                        0,
+                        "View Layers",
+                        "View layers to render, separated by commas (instead of the scene's)");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
   prop = RNA_def_string(ot->srna,
                         "camera",

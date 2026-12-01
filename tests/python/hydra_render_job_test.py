@@ -16,6 +16,7 @@ import _bpy_hydra
 import numpy as np
 
 RENDERED = []
+FRAMES = []
 
 
 class JobEngine(bpy.types.RenderEngine):
@@ -31,6 +32,7 @@ class JobEngine(bpy.types.RenderEngine):
     def render(self, depsgraph):
         camera = self.camera_override.name if self.camera_override else None
         RENDERED.append((self.bl_idname, self.resolution_x, self.resolution_y, camera))
+        FRAMES.append((depsgraph.scene.frame_current, depsgraph.view_layer.name))
         result = self.begin_result(0, 0, self.resolution_x, self.resolution_y)
         for render_pass in result.layers[0].passes:
             colour = (1.0, 1.0, 0.0, 1.0)[:render_pass.channels] if render_pass.name == "spec" else \
@@ -92,6 +94,31 @@ def main():
         names |= {c.rsplit(".", 1)[0].split(".", 1)[-1] for c in image.spec().channelnames}
         index += 1
     results["the job engine's passes in the result"] = ("spec" in names, True)
+
+    # An animation over a frame list, on the job's view layers only (plan 33 > C3): a shot's frames, its passes.
+    scene.view_layers[0].name = "beauty"
+    scene.view_layers.new("hero")
+    scene.render.image_settings.media_type = "IMAGE"
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.filepath = os.path.join(folder, "anim_")
+    frame_before = scene.frame_current
+    FRAMES.clear()
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="3,5-6",
+                          view_layers="hero")
+    results["the job's frames, on its view layers"] = (list(FRAMES), [(3, "hero"), (5, "hero"), (6, "hero")])
+    results["the scene's frame back"] = (scene.frame_current, frame_before)
+    FRAMES.clear()
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="2",
+                          view_layers="beauty, hero")
+    results["several view layers"] = (sorted(FRAMES), [(2, "beauty"), (2, "hero")])
+    results["an animation writes the scene's output"] = (sorted(os.listdir(folder))[:2], ["anim_0002.png",
+                                                                                         "anim_0003.png"])
+    for name in os.listdir(folder):
+        if name.startswith("anim_"):
+            os.remove(os.path.join(folder, name))
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="4",
+                          write_output=False)
+    results["a job without output writes nothing"] = ([n for n in os.listdir(folder) if n.startswith("anim_")], [])
 
     # The next plain render is the scene's own again (Workbench: fast, no window).
     RENDERED.clear()

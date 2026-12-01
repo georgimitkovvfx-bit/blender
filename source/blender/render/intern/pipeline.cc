@@ -2473,7 +2473,8 @@ void RE_RenderAnim(Render *re,
   const bool is_movie = BKE_imtype_is_movie(image_format.imtype);
   const bool is_multiview_name = ((rd.scemode & R_MULTIVIEW) != 0 &&
                                   (image_format.views_format == R_IMF_VIEWS_INDIVIDUAL));
-  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT);
+  /* USDNODES: a render job may write nothing (USD Nodes plan 33 > C3). */
+  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT) && re->job_override.write_output;
 
   /* Disable file writing if postprocessing is also disabled or if it's explicitly disabled by the
    * user. */
@@ -2559,7 +2560,10 @@ void RE_RenderAnim(Render *re,
     /* Only border now, TODO(ton): camera lens. */
     render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, true, false);
 
-    if (nfra != scene->r.cfra) {
+    /* USDNODES: a render job's frame list instead of every `tfra`-th frame (USD Nodes plan 33 > C3). */
+    if (!re->job_override.frames.is_empty() ? !re->job_override.wants_frame(scene->r.cfra) :
+                                              nfra != scene->r.cfra)
+    {
       /* Skip this frame, but could update for physics and particles system. */
       continue;
     }
