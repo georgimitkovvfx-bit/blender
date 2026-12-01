@@ -11035,6 +11035,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("CompositorNode", "CompositorNodeAntiAliasing");
   define("CompositorNode", "CompositorNodeBilateralblur");
   define("CompositorNode", "CompositorNodeBlankImage");
+  define("CompositorNode", "CompositorNodeUSDRender"); /* USDNODES: USD Nodes plan 33 > D1 */
   define("CompositorNode", "CompositorNodeBlur");
   define("CompositorNode", "CompositorNodeBokehBlur");
   define("CompositorNode", "CompositorNodeBokehImage");
