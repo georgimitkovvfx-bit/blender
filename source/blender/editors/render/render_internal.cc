@@ -187,7 +187,7 @@ static Object *render_job_camera_get(wmOperator *op, Main *bmain, Object *fallba
   if (name[0] == '\0') {
     return fallback;
   }
-  Object *ob = static_cast<Object *>(
+  Object *ob = reinterpret_cast<Object *>(
       BKE_libblock_find_name(bmain, ID_OB, name, std::nullopt));
   return (ob && ob->type == OB_CAMERA) ? ob : fallback;
 }

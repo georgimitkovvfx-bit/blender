@@ -74,7 +74,7 @@ def main():
     scene_camera = scene.camera
     scene.render.filepath = os.path.join(folder, "job.png")
     bpy.ops.render.render(write_still=True, engine=JobEngine.bl_idname, resolution=(40, 20), camera="JobCam")
-    results["the job's engine, size and camera"] = (RENDERED, [(JobEngine.bl_idname, 40, 20, "JobCam")])
+    results["the job's engine, size and camera"] = (list(RENDERED), [(JobEngine.bl_idname, 40, 20, "JobCam")])
     results["the scene's camera untouched"] = (scene.camera, scene_camera)
     results["written at the job's size"] = (written_size(scene.render.filepath), (40, 20))
     results["the scene's engine untouched"] = (scene.render.engine, "BLENDER_EEVEE")
@@ -101,7 +101,7 @@ def main():
     scene.render.image_settings.file_format = "PNG"
     scene.render.filepath = os.path.join(folder, "plain.png")
     bpy.ops.render.render(write_still=True)
-    results["a plain render after: the scene's engine"] = (RENDERED, [])
+    results["a plain render after: the scene's engine"] = (list(RENDERED), [])
     results["a plain render after: the scene's size"] = (written_size(scene.render.filepath), (32, 32))
 
     # Blender's Hydra engine renders at the job's size too (it read the scene's before).
