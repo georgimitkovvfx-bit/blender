@@ -1639,6 +1639,11 @@ RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype, const 
   if (v3d && drawtype == OB_RENDER && ED_view3d_shading_has_own_engine(&v3d->shading)) {
     return RE_engines_find(v3d->shading.render_engine);
   }
+  /* USDNODES: a viewport kept Rendered for its own engine (file load), which is not registered (the add-on is off):
+   * Blender's Workbench, not a full render with the scene's engine. */
+  if (v3d && drawtype == OB_RENDER && v3d->shading.render_engine[0]) {
+    return RE_engines_find(RE_engine_id_BLENDER_WORKBENCH);
+  }
   RenderEngineType *type = RE_engines_find(scene->r.engine);
   if (drawtype == OB_MATERIAL && (type->flag & RE_USE_EEVEE_VIEWPORT)) {
     return RE_engines_find(RE_engine_id_BLENDER_EEVEE);

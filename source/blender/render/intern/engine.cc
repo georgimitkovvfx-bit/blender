@@ -1039,6 +1039,15 @@ bool RE_engine_render(Render *re, bool do_all)
   /* Create engine. */
   RenderEngine *engine = re->engine;
 
+  /* USDNODES: a kept (persistent) engine is for its own type only. A render job names its engine (USD Nodes plan 33),
+   * so the scene's engine change that frees kept engines (#ED_render_engine_changed) never happens between them:
+   * F12 after a Live job rendered with Live's engine, a job after a persistent Cycles render with Cycles. */
+  if (engine && engine->type != type) {
+    RE_engine_free(engine);
+    engine = nullptr;
+    re->engine = nullptr;
+  }
+
   if (!engine) {
     engine = RE_engine_create(type);
     re->engine = engine;

@@ -475,15 +475,23 @@ static PyObject *render_job_free_func(PyObject * /*self*/, PyObject *args)
     PyErr_SetString(PyExc_TypeError, "render_job_free: a scene");
     return nullptr;
   }
+  /* USDNODES: a render job may still use its kept engine after its completion callbacks ran (the engine's
+   * RE_ENGINE_RENDERING flag is cleared before the job's thread is done with it): False, try again when it has ended. */
+  if (G.is_rendering) {
+    Py_RETURN_FALSE;
+  }
   RE_FreePersistentData(scene);
-  Py_RETURN_NONE;
+  Py_RETURN_TRUE;
 }
 
 /* USDNODES: a running render job stops, as Esc stops it (a Live render restarted after an edit, USD
  * Nodes plan 33 > G1). */
 static PyObject *render_job_stop_func(PyObject * /*self*/, PyObject * /*args*/)
 {
-  G.is_break = true;
+  /* USDNODES: only a running render: a break left set would report the next job that ends as cancelled. */
+  if (G.is_rendering) {
+    G.is_break = true;
+  }
   Py_RETURN_NONE;
 }
 

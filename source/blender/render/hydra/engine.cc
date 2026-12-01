@@ -242,7 +242,7 @@ bool Engine::stage_set(const std::string &key,
   if (root_matrix) {
     it->second->set_root_transform(*root_matrix);
   }
-  if (scene_) {
+  if (scene_ && depsgraph_) { /* USDNODES: only a synced scene (#FinalEngine::render forgets it) */
     it->second->set_scene_time(double(scene_->r.cfra) + double(scene_->r.subframe));
   }
   show_blender_scene_ = show_blender_scene;
