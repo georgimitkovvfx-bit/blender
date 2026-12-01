@@ -369,8 +369,13 @@ bool Engine::pick(const pxr::GfMatrix4d &view,
     if (hit.objectId.HasPrefix(item.second->prefix())) {
       r_result.key = item.first;
       /* The prim as its stage names it; an instance has no prim of its own in the render index. */
-      const pxr::SdfPath scene_path =
-          pxr::HdxPrimOriginInfo::FromPickHit(render_index_.get(), hit).GetFullPath();
+      const pxr::HdxPrimOriginInfo origin = pxr::HdxPrimOriginInfo::FromPickHit(
+          render_index_.get(), hit);
+      const pxr::SdfPath scene_path = origin.GetFullPath();
+      r_result.instancers.clear();
+      for (const auto &level : origin.ComputeInstancerContext()) {
+        r_result.instancers.append({level.first.GetString(), level.second});
+      }
       r_result.path = scene_path.IsEmpty() ? hit.objectId
                                                  .ReplacePrefix(item.second->prefix(),
                                                                 pxr::SdfPath::AbsoluteRootPath())
