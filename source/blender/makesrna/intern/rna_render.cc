@@ -992,6 +992,15 @@ static void rna_def_render_engine(BlenderRNA *brna)
                            "Use EEVEE Viewport",
                            "Uses EEVEE for viewport shading in Material Preview shading mode");
 
+  /* USDNODES: USD Nodes plan 33 > A, ADR 0090. */
+  prop = RNA_def_property(srna, "bl_use_viewport_only", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "type->flag", RE_USE_VIEWPORT_ONLY);
+  RNA_def_property_flag(prop, PROP_REGISTER_OPTIONAL);
+  RNA_def_property_ui_text(prop,
+                           "Viewport Only",
+                           "Render engine is a 3D viewport's own renderer: not listed as the scene's "
+                           "render engine (a scene that already uses it keeps it)");
+
   prop = RNA_def_property(srna, "bl_use_custom_freestyle", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "type->flag", RE_USE_CUSTOM_FREESTYLE);
   RNA_def_property_flag(prop, PROP_REGISTER_OPTIONAL);
