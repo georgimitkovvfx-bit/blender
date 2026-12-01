@@ -1134,6 +1134,13 @@ static VectorSet<Scene *> get_scenes_that_needs_render_by_node_group(
     }
   }
 
+  /* USDNODES: USD Render nodes read the pipeline scene's Render Result (USD Nodes plan 33 > D1). */
+  for (const bNode *node : node_group.nodes_by_type("CompositorNodeUSDRender"_ustr)) {
+    if (!node->is_muted()) {
+      needed_scenes_to_render.add(&pipeline_scene);
+    }
+  }
+
   /* Cryptomatte nodes. */
   for (const bNode *node : node_group.nodes_by_type("CompositorNodeCryptomatteV2"_ustr)) {
     if (!node->is_muted() && node->custom1 == CMP_NODE_CRYPTOMATTE_SOURCE_RENDER && node->id) {

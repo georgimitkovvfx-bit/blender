@@ -91,6 +91,7 @@ set(SRC
   nodes/node_composite_posterize.cc
   nodes/node_composite_relative_to_pixel.cc
   nodes/node_composite_render_layers.cc
+  nodes/node_composite_usd_render.cc
   nodes/node_composite_rgb_curves.cc
   nodes/node_composite_rgb_to_bw.cc
   nodes/node_composite_rotate.cc
