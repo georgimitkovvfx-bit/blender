@@ -8,6 +8,7 @@
 
 #include <fmt/format.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
@@ -181,6 +182,46 @@ static bool do_write_image_or_movie(Render *re,
                                     const int totvideos,
                                     const char *filepath_override,
                                     const bool write_anim_or_still);
+
+/* USDNODES: a render job's own output format, from its path's extension (USD Nodes plan 33 > D3);
+ * false when the job has no output of its own. */
+static bool render_job_output_format(const Render *re,
+                                     const Scene *scene,
+                                     ImageFormatData &r_format)
+{
+  const std::string &path = re->job_override.output;
+  if (path.empty()) {
+    return false;
+  }
+  BKE_image_format_init_for_write(&r_format, scene, nullptr);
+  r_format.media_type = MEDIA_TYPE_IMAGE;
+  std::string ext = path.substr(path.find_last_of('.') == std::string::npos ? path.size() :
+                                                                                path.find_last_of('.'));
+  for (char &c : ext) {
+    c = char(std::tolower(c));
+  }
+  if (ext == ".png") {
+    r_format.imtype = R_IMF_IMTYPE_PNG;
+    r_format.depth = R_IMF_CHAN_DEPTH_8;
+    r_format.color_mode = ImColorMode::RGBA;
+  }
+  else if (ext == ".jpg" || ext == ".jpeg") {
+    r_format.imtype = R_IMF_IMTYPE_JPEG90;
+    r_format.depth = R_IMF_CHAN_DEPTH_8;
+    r_format.color_mode = ImColorMode::RGB;
+  }
+  else if (ext == ".tif" || ext == ".tiff") {
+    r_format.imtype = R_IMF_IMTYPE_TIFF;
+    r_format.depth = R_IMF_CHAN_DEPTH_16;
+    r_format.color_mode = ImColorMode::RGBA;
+  }
+  else {
+    r_format.imtype = R_IMF_IMTYPE_OPENEXR;
+    r_format.depth = R_IMF_CHAN_DEPTH_16;
+    r_format.color_mode = ImColorMode::RGBA;
+  }
+  return true;
+}
 
 /* default callbacks, set in each new render */
 static void result_rcti_nothing(void * /*arg*/, RenderResult * /*rr*/) {}
@@ -2089,9 +2130,13 @@ void RE_RenderFrame(Render *re,
 
     do_render_full_pipeline(re);
 
-    const bool should_write = write_still && !(re->flag & R_SKIP_WRITE);
+    const bool job_output = !re->job_override.output.empty();
+    const bool should_write = (write_still || job_output) && !(re->flag & R_SKIP_WRITE);
     bool is_written = false;
-    if (should_write && !G.is_break) {
+    if (should_write && !G.is_break && job_output) {
+      is_written = do_write_image_or_movie(re, bmain, scene, 0, nullptr, true);
+    }
+    else if (should_write && !G.is_break) {
       if (BKE_imtype_is_movie(rd.im_format.imtype)) {
         /* operator checks this but in case its called from elsewhere */
         printf("Error: cannot write single images with a movie format!\n");
@@ -2332,7 +2377,33 @@ static bool do_write_image_or_movie(Render *re,
                               (re_type->flag & RE_USE_POSTPROCESS)) &&
                              write_anim_or_still;
 
-  if (do_write_file) {
+  ImageFormatData job_format;
+  if (do_write_file && render_job_output_format(re, scene, job_format)) {
+    /* USDNODES: a render job's own output (USD Nodes plan 33 > D3). */
+    RE_AcquireResultImageViews(re, &rres);
+    const Vector<path_templates::Error> errors = BKE_image_path_from_imformat(
+        filepath,
+        re->job_override.output.c_str(),
+        BKE_main_blendfile_path(bmain),
+        nullptr,
+        scene->r.cfra,
+        &job_format,
+        false,
+        true,
+        nullptr);
+    if (errors.is_empty()) {
+      BLI_file_ensure_parent_dir_exists(filepath);
+      ok = BKE_image_render_write(re->reports, &rres, scene, true, filepath, &job_format, true);
+    }
+    else {
+      BKE_report_path_template_errors(
+          re->reports, RPT_ERROR, re->job_override.output.c_str(), errors);
+      ok = false;
+    }
+    RE_ReleaseResultImageViews(re, &rres);
+    BKE_image_format_free(&job_format);
+  }
+  else if (do_write_file) {
     RE_AcquireResultImageViews(re, &rres);
 
     /* write movie or image */
@@ -2501,11 +2572,12 @@ void RE_RenderAnim(Render *re,
   BKE_image_format_init_for_write(&image_format, scene, nullptr, true);
 
   const int totvideos = BKE_scene_multiview_num_videos_get(&rd, &image_format);
-  const bool is_movie = BKE_imtype_is_movie(image_format.imtype);
+  const bool is_movie = BKE_imtype_is_movie(image_format.imtype) && re->job_override.output.empty();
   const bool is_multiview_name = ((rd.scemode & R_MULTIVIEW) != 0 &&
                                   (image_format.views_format == R_IMF_VIEWS_INDIVIDUAL));
   /* USDNODES: a render job may write nothing (USD Nodes plan 33 > C3). */
-  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT) && re->job_override.write_output;
+  const bool write_anim = ((scene->r.mode & R_SAVE_OUTPUT) && re->job_override.write_output) ||
+                          !re->job_override.output.empty();
 
   /* Disable file writing if postprocessing is also disabled or if it's explicitly disabled by the
    * user. */
@@ -2601,8 +2673,8 @@ void RE_RenderAnim(Render *re,
 
     nfra += tfra;
 
-    /* Touch/NoOverwrite options are only valid for image's */
-    if (is_movie == false && do_write_file) {
+    /* Touch/NoOverwrite options are only valid for image's (USDNODES: and the scene's output path) */
+    if (is_movie == false && do_write_file && re->job_override.output.empty()) {
       path_templates::VariableMap template_variables;
       BKE_blender_project_read_callback(bmain, [&](const bke::BlenderProject *project) {
         BKE_add_template_variables_general(template_variables, &scene->id, project);
