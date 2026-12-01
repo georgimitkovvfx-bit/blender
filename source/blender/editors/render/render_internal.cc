@@ -218,6 +218,7 @@ static RenderJobOverride render_job_override_get(wmOperator *op)
     }
   }
   job.write_output = RNA_boolean_get(op->ptr, "write_output");
+  job.persistent = RNA_boolean_get(op->ptr, "persistent");
   job.output = RNA_string_get(op->ptr, "output");
   job.compositing = RNA_enum_get(op->ptr, "compositing");
   /* `view_layers`: "beauty,hero". */
@@ -1217,6 +1218,12 @@ void RENDER_OT_render(wmOperatorType *ot)
                         "Frames",
                         "Frames an animation renders, e.g. \"1001-1010,1020\" (instead of every frame of "
                         "the range)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_boolean(ot->srna,
+                         "persistent",
+                         false,
+                         "Persistent",
+                         "Keep the render engine (and its scene) after the render, for the next one");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
   prop = RNA_def_boolean(ot->srna,
                          "write_output",

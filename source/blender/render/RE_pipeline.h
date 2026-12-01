@@ -351,6 +351,9 @@ struct RenderJobOverride {
   blender::Vector<int> frames;
   /** False: an animation writes no output files (the job shows its frames itself). */
   bool write_output = true;
+  /** The engine is kept after the render, for the next (Live, USD Nodes plan 33 > G1): the render
+   * data's persistent data flag, as Cycles' *Persistent Data*; #RE_FreePersistentData lets it go. */
+  bool persistent = false;
   /** The job's own output (USD Nodes plan 33 > D3): every rendered frame's image — the composite when
    * compositing — written here (`#` the frame) in the format its extension names (.exr: half float
    * RGBA, .png: 8-bit RGBA, .jpg, .tif: 16-bit), instead of the scene's output path and format. */
@@ -371,7 +374,7 @@ struct RenderJobOverride {
   bool is_set() const
   {
     return engine[0] != '\0' || resolution[0] > 0 || !frames.is_empty() || !view_layers.is_empty() ||
-           !write_output || compositing != -1 || !output.empty();
+           !write_output || compositing != -1 || !output.empty() || persistent;
   }
 };
 /** Every following render of `re` uses `job` (copied); nullptr returns to the scene's settings (and
