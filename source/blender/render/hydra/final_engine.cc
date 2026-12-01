@@ -27,6 +27,12 @@ namespace blender::render::hydra {
 
 void FinalEngine::render()
 {
+  /* USDNODES: a render whose update failed (an error in the engine's Python update) was never synced: nothing to
+   * render, and a kept (persistent) engine's depsgraph from its previous render is freed by now. */
+  if (depsgraph_ == nullptr) {
+    CLOG_ERROR(LOG_HYDRA_RENDER, "render without a synced scene (the engine's update failed)");
+    return;
+  }
   const ViewLayer *view_layer = DEG_get_evaluated_view_layer(depsgraph_);
 
   char scene_name[MAX_ID_FULL_NAME];
@@ -102,6 +108,8 @@ void FinalEngine::render()
 
   update_render_result(width, height, view_layer->name);
   render_task_delegate_->unbind();
+  /* USDNODES: the render's depsgraph ends with it; the next render syncs its own first. */
+  depsgraph_ = nullptr;
 }
 
 const Object *FinalEngine::camera_object() const
