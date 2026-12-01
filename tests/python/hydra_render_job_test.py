@@ -17,6 +17,7 @@ import numpy as np
 
 RENDERED = []
 FRAMES = []
+ENGINES_MADE = []
 
 
 class JobEngine(bpy.types.RenderEngine):
@@ -30,6 +31,9 @@ class JobEngine(bpy.types.RenderEngine):
         self.register_pass(scene, renderlayer, "spec", 3, "RGB", "COLOR")
 
     def render(self, depsgraph):
+        if not getattr(self, "counted", False):  # a kept (persistent) engine is the same Python object
+            self.counted = True
+            ENGINES_MADE.append(self.bl_idname)
         camera = self.camera_override.name if self.camera_override else None
         RENDERED.append((self.bl_idname, self.resolution_x, self.resolution_y, camera))
         FRAMES.append((depsgraph.scene.frame_current, depsgraph.view_layer.name))
@@ -177,6 +181,20 @@ def main():
         ["anim_0002.exr", "anim_0003.exr"])
     results["nothing to the scene's output"] = ([n for n in os.listdir(folder) if n.startswith("scene_out_")], [])
     scene.compositor_effects.remove(effect)
+
+    # A persistent job keeps its engine for the next render (plan 33 > G1: Live), until freed.
+    _bpy_hydra.render_job_free(scene)
+    ENGINES_MADE.clear()
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8), persistent=True)
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8), persistent=True)
+    results["a persistent job's engine made once for two renders"] = (len(ENGINES_MADE), 1)
+    _bpy_hydra.render_job_free(scene)
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8), persistent=True)
+    results["after render_job_free: a new engine"] = (len(ENGINES_MADE), 2)
+    _bpy_hydra.render_job_free(scene)
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8))
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8))
+    results["a plain job's engine made for every render"] = (len(ENGINES_MADE), 4)
 
     # The next plain render is the scene's own again (Workbench: fast, no window).
     RENDERED.clear()

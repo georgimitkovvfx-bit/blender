@@ -1952,6 +1952,9 @@ static bool render_init_from_main(Render *re,
       job_rd.size = 100;
     }
     job_rd.mode &= ~R_BORDER;
+    if (re->job_override.persistent) {
+      job_rd.mode |= R_PERSISTENT_DATA;
+    }
     rd = &job_rd;
   }
 

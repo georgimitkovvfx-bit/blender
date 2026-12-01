@@ -13,6 +13,7 @@
 #include "../generic/py_capi_utils.hh"
 #include "bpy_rna.hh"
 
+#include "BKE_global.hh"
 #include "BKE_context.hh"
 
 #include "RNA_prototypes.hh"
@@ -462,6 +463,30 @@ static PyObject *engine_viewport_aovs_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* USDNODES: a scene's kept render engine freed (a persistent render job's, USD Nodes plan 33 > G1). */
+static PyObject *render_job_free_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyscene;
+  if (!PyArg_ParseTuple(args, "O:render_job_free", &pyscene)) {
+    return nullptr;
+  }
+  const Scene *scene = pyrna_to_pointer<Scene>(pyscene, RNA_Scene);
+  if (scene == nullptr) {
+    PyErr_SetString(PyExc_TypeError, "render_job_free: a scene");
+    return nullptr;
+  }
+  RE_FreePersistentData(scene);
+  Py_RETURN_NONE;
+}
+
+/* USDNODES: a running render job stops, as Esc stops it (a Live render restarted after an edit, USD
+ * Nodes plan 33 > G1). */
+static PyObject *render_job_stop_func(PyObject * /*self*/, PyObject * /*args*/)
+{
+  G.is_break = true;
+  Py_RETURN_NONE;
+}
+
 static PyObject *engine_set_render_tags_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pyengine, *pytags;
@@ -616,6 +641,8 @@ static PyMethodDef methods[] = {
     {"engine_headlight", engine_headlight_func, METH_VARARGS, ""},       /* USDNODES */
     {"engine_set_render_tags", engine_set_render_tags_func, METH_VARARGS, ""}, /* USDNODES */
     {"engine_viewport_aovs", engine_viewport_aovs_func, METH_VARARGS, ""},
+    {"render_job_free", render_job_free_func, METH_VARARGS, ""},
+    {"render_job_stop", render_job_stop_func, METH_NOARGS, ""},
     {"engine_render_setting_descriptors",
      engine_render_setting_descriptors_func,
      METH_VARARGS,
@@ -671,7 +698,8 @@ PyObject *BPyInit_hydra()
                            "usd_render_node",
                            "render_job_effects",
                            "render_job_output",
-                           "viewport_aovs"}) {
+                           "viewport_aovs",
+                           "render_job_persistent"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
