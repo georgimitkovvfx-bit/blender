@@ -156,6 +156,8 @@ struct Render : public BaseRender {
   struct Object *camera_override = nullptr;
   /** USDNODES: the render job's own settings (#RE_SetJobOverride, USD Nodes plan 33 > C). */
   RenderJobOverride job_override;
+  /** USDNODES: the job's compositor effects, localized copies owned here (#RE_SetJobEffects). */
+  blender::Vector<struct bNodeTree *> job_effects;
 
   render::TilesHighlight tile_highlight;
 

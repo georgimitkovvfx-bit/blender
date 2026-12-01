@@ -1996,6 +1996,23 @@ static void render_update_depsgraph(Render *re)
     Scene *scene_eval = DEG_get_evaluated_scene(re->pipeline_depsgraph);
     SET_FLAG_FROM_TEST(scene_eval->r.scemode, re->job_override.compositing == 1, R_DOCOMP);
   }
+
+  /* USDNODES: a render job's own effects replace the evaluated scene's (USD Nodes plan 33 > D2):
+   * every compositing check and the compositor read that list. Its node groups are the job's
+   * localized copies, not data the user edits; the evaluated scene frees the list, not them. */
+  if (!re->job_effects.is_empty()) {
+    Scene *scene_eval = DEG_get_evaluated_scene(re->pipeline_depsgraph);
+    const SceneCompositorEffect *first = scene_eval->compositor_effects.first();
+    if (first == nullptr || first->node_group != re->job_effects.first()) {
+      bke::compositor::free_effects(*scene_eval);
+      for (bNodeTree *node_group : re->job_effects) {
+        SceneCompositorEffect *effect = MEM_new<SceneCompositorEffect>("Render Job Effect");
+        STRNCPY(effect->name, node_group->id.name + 2);
+        effect->node_group = node_group;
+        BLI_addtail(&scene_eval->compositor_effects, effect);
+      }
+    }
+  }
 }
 
 static void render_init_depsgraph(Render *re)
