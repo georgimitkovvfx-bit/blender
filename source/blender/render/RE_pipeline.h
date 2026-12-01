@@ -351,6 +351,9 @@ struct RenderJobOverride {
   blender::Vector<int> frames;
   /** False: an animation writes no output files (the job shows its frames itself). */
   bool write_output = true;
+  /** The job's compositing: -1 the scene's, 0 off (the raw passes), 1 on (the scene's effects even with the
+   * scene's Compositing off). Applied to the pipeline's evaluated scene only. */
+  int compositing = -1;
   /** The view layers rendered (the job's passes); empty: the scene's. */
   blender::Vector<std::string> view_layers;
   bool wants_view_layer(const char *name) const
@@ -364,7 +367,7 @@ struct RenderJobOverride {
   bool is_set() const
   {
     return engine[0] != '\0' || resolution[0] > 0 || !frames.is_empty() || !view_layers.is_empty() ||
-           !write_output;
+           !write_output || compositing != -1;
   }
 };
 /** Every following render of `re` uses `job` (copied); nullptr returns to the scene's settings. */

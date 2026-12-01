@@ -120,6 +120,35 @@ def main():
                           write_output=False)
     results["a job without output writes nothing"] = ([n for n in os.listdir(folder) if n.startswith("anim_")], [])
 
+    # A job's compositing (plan 33 > C4): the scene's comp turns the engine's blue into green.
+    comp = bpy.data.node_groups.new("Job Comp", "CompositorNodeTree")
+    comp.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    rgb = comp.nodes.new("CompositorNodeRGB")
+    rgb.outputs[0].default_value = (0.0, 1.0, 0.0, 1.0)
+    comp.links.new(rgb.outputs[0], comp.nodes.new("NodeGroupOutput").inputs[0])
+    effect = scene.compositor_effects.new("Job Comp")
+    effect.node_group = comp
+    scene.render.image_settings.media_type = "IMAGE"
+    scene.render.image_settings.file_format = "PNG"
+
+    def written_colour(**options):
+        path = os.path.join(folder, "comp.png")
+        scene.render.filepath = path
+        bpy.ops.render.render(write_still=True, engine=JobEngine.bl_idname, resolution=(8, 8), **options)
+        image = bpy.data.images.load(path)
+        colour = tuple(round(v) for v in image.pixels[0:3])
+        bpy.data.images.remove(image)
+        return colour
+
+    scene.render.use_compositing = True
+    results["compositing: the scene's (on)"] = (written_colour(), (0, 1, 0))
+    results["compositing: off for the job"] = (written_colour(compositing="OFF"), (0, 0, 1))
+    scene.render.use_compositing = False
+    results["compositing: the scene's (off)"] = (written_colour(), (0, 0, 1))
+    results["compositing: on for the job"] = (written_colour(compositing="ON"), (0, 1, 0))
+    results["the scene's Compositing untouched"] = (scene.render.use_compositing, False)
+    scene.compositor_effects.remove(effect)
+
     # The next plain render is the scene's own again (Workbench: fast, no window).
     RENDERED.clear()
     scene.render.engine = "BLENDER_WORKBENCH"
