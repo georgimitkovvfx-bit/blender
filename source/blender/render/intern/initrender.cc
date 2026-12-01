@@ -34,6 +34,11 @@ Object *RE_GetCamera(Render *re)
   return BKE_camera_multiview_render(*re->main, re->scene, camera, re->viewname);
 }
 
+void RE_SetJobOverride(Render *re, const RenderJobOverride *job)
+{
+  re->job_override = job ? *job : RenderJobOverride();
+}
+
 void RE_SetOverrideCamera(Render *re, Object *cam_ob)
 {
   re->camera_override = cam_ob;

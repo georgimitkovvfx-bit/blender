@@ -166,6 +166,39 @@ static void get_render_operator_frame_range(wmOperator *render_operator,
 }
 
 /* executes blocking render */
+/* USDNODES: the operator's `engine` and `resolution`: a render job's own settings instead of the
+ * scene's (USD Nodes plan 33 > C, ADR 0090). */
+static RenderJobOverride render_job_override_get(wmOperator *op)
+{
+  RenderJobOverride job;
+  RNA_string_get(op->ptr, "engine", job.engine);
+  RNA_int_get_array(op->ptr, "resolution", job.resolution);
+  if (job.resolution[0] <= 0 || job.resolution[1] <= 0) {
+    job.resolution[0] = job.resolution[1] = 0;
+  }
+  return job;
+}
+
+/* USDNODES: the operator's `camera` (an object's name), else the 3D viewport's local camera. */
+static Object *render_job_camera_get(wmOperator *op, Main *bmain, Object *fallback)
+{
+  char name[MAX_ID_NAME - 2];
+  RNA_string_get(op->ptr, "camera", name);
+  if (name[0] == '\0') {
+    return fallback;
+  }
+  Object *ob = static_cast<Object *>(
+      BKE_libblock_find_name(bmain, ID_OB, name, std::nullopt));
+  return (ob && ob->type == OB_CAMERA) ? ob : fallback;
+}
+
+/* The engine a render uses: the operator's, else the scene's. */
+static RenderEngineType *render_job_engine_find(wmOperator *op, const Scene *scene)
+{
+  const RenderJobOverride job = render_job_override_get(op);
+  return RE_engines_find(job.engine[0] ? job.engine : scene->r.engine);
+}
+
 static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
 {
   ViewLayer *single_layer = nullptr;
@@ -189,8 +222,9 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
 
   ViewLayer *active_layer = use_sequencer_scene ? BKE_view_layer_default_render(scene) :
                                                   CTX_data_view_layer(C);
-  RenderEngineType *re_type = RE_engines_find(scene->r.engine);
-  Object *camera_override = v3d ? V3D_CAMERA_LOCAL(v3d) : nullptr;
+  RenderEngineType *re_type = render_job_engine_find(op, scene);
+  Object *camera_override = render_job_camera_get(
+      op, mainp, v3d ? V3D_CAMERA_LOCAL(v3d) : nullptr);
 
   /* Cannot do render if there is not this function. */
   if (re_type->render == nullptr) {
@@ -231,6 +265,10 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
   ED_editors_flush_edits(mainp);
 
   re = RE_NewSceneRender(scene);
+  {
+    const RenderJobOverride job = render_job_override_get(op);
+    RE_SetJobOverride(re, job.is_set() ? &job : nullptr);
+  }
 
   G.is_break = false;
 
@@ -267,6 +305,7 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
   }
 
   RE_SetReports(re, nullptr);
+  RE_SetJobOverride(re, nullptr); /* USDNODES: the scene's own settings for later renders. */
 
   ED_render_view3d_auto_pause(mainp, false);
 
@@ -637,6 +676,7 @@ static void render_endjob(void *rjv)
   /* Clear display GPU context and callbacks since this may be used again
    * by e.g. the sequencer (#24508). */
   RE_display_free(rj->re);
+  RE_SetJobOverride(rj->re, nullptr); /* USDNODES: the scene's own settings for later renders. */
 
   if (rj->main != G_MAIN) {
     BKE_main_free(rj->main);
@@ -825,8 +865,8 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
 
   ViewLayer *active_layer = use_sequencer_scene ? BKE_view_layer_default_render(scene) :
                                                   CTX_data_view_layer(C);
-  RenderEngineType *re_type = RE_engines_find(scene->r.engine);
-  Object *camera_override = v3d ? V3D_CAMERA_LOCAL(v3d) : nullptr;
+  RenderEngineType *re_type = render_job_engine_find(op, scene);
+  Object *camera_override = render_job_camera_get(op, bmain, v3d ? V3D_CAMERA_LOCAL(v3d) : nullptr);
 
   /* Cannot do render if there is not this function. */
   if (re_type->render == nullptr) {
@@ -981,6 +1021,10 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
 
   /* setup new render */
   re = RE_NewSceneRender(scene);
+  {
+    const RenderJobOverride job = render_job_override_get(op);
+    RE_SetJobOverride(re, job.is_set() ? &job : nullptr);
+  }
   RE_display_init(re);
   RE_display_ensure_gpu_context(re);
   IMB_ensure_gpu_context();
@@ -1080,6 +1124,32 @@ void RENDER_OT_render(wmOperatorType *ot)
                         "Render Layer",
                         "Single render layer to re-render (used only when animation is disabled)");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+  /* USDNODES: USD Nodes plan 33 > C, ADR 0090. */
+  prop = RNA_def_string(ot->srna,
+                        "engine",
+                        nullptr,
+                        64,
+                        "Engine",
+                        "Render engine to render with instead of the scene's (a viewport-only one too)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_int_array(ot->srna,
+                           "resolution",
+                           2,
+                           nullptr,
+                           0,
+                           INT_MAX,
+                           "Resolution",
+                           "Pixels to render instead of the scene's resolution (0: the scene's)",
+                           0,
+                           65536);
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  prop = RNA_def_string(ot->srna,
+                        "camera",
+                        nullptr,
+                        MAX_ID_NAME - 2,
+                        "Camera",
+                        "Camera object to render through instead of the scene's");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
   prop = RNA_def_string(ot->srna,
                         "scene",
                         nullptr,

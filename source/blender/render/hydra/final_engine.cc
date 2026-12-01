@@ -32,7 +32,9 @@ void FinalEngine::render()
   char scene_name[MAX_ID_FULL_NAME];
   BKE_id_full_name_get(scene_name, &scene_->id, 0);
 
-  const RenderData &r = scene_->r;
+  /* USDNODES: the render's own copy of the render data, which a render job's resolution and
+   * border reach (the evaluated scene keeps the scene's; USD Nodes plan 33 > C). */
+  const RenderData &r = *RE_engine_get_render_data(bl_engine_->re);
   pxr::GfVec4f border(0, 0, 1, 1);
   if (r.mode & R_BORDER) {
     border.Set(r.border.xmin,

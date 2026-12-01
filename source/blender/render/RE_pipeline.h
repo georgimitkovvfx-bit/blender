@@ -331,6 +331,24 @@ void RE_InitState(struct Render *re,
  */
 struct Object *RE_GetCamera(struct Render *re);
 void RE_SetOverrideCamera(struct Render *re, struct Object *cam_ob);
+
+/**
+ * USDNODES: a render job's own settings, used instead of the scene's (USD Nodes plan 33 > C,
+ * ADR 0090): the add-on's Render node renders the graph's USD render settings with its engine
+ * without writing them into `scene->r`. Empty / zero fields keep the scene's.
+ */
+struct RenderJobOverride {
+  /** A render engine's idname: a viewport-only one too (#RE_USE_VIEWPORT_ONLY). */
+  char engine[64] = "";
+  /** Pixels, the scene's resolution percentage not applied; 0 keeps the scene's. */
+  int resolution[2] = {0, 0};
+  bool is_set() const
+  {
+    return engine[0] != '\0' || resolution[0] > 0;
+  }
+};
+/** Every following render of `re` uses `job` (copied); nullptr returns to the scene's settings. */
+void RE_SetJobOverride(struct Render *re, const RenderJobOverride *job);
 /**
  * Per render, there's one persistent view-plane. Parts will set their own view-planes.
  *
