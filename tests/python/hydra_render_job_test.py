@@ -45,6 +45,12 @@ class JobEngine(bpy.types.RenderEngine):
         self.end_result(result)
 
 
+OtherJobEngine = type("OtherJobEngine", (bpy.types.RenderEngine,), {
+    "bl_idname": "USDNODES_RJ_OTHER_TEST", "bl_label": "Render Job Other Test", "bl_use_viewport_only": True,
+    "bl_use_postprocess": True, "update_render_passes": JobEngine.update_render_passes, "render": JobEngine.render})
+"""Another engine type (not a subclass: Blender would register the two as one)."""
+
+
 class StormJobEngine(bpy.types.HydraRenderEngine):
     bl_idname = "USDNODES_RENDER_JOB_STORM_TEST"
     bl_label = "Render Job Storm Test"
@@ -212,6 +218,18 @@ def main():
     bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8))
     bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8))
     results["a plain job's engine made for every render"] = (len(ENGINES_MADE), 4)
+
+    # A kept engine renders for its own type only: a job with another engine (or F12 after Live) gets its own.
+    bpy.utils.register_class(OtherJobEngine)
+    ENGINES_MADE.clear()
+    RENDERED.clear()
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8), persistent=True)
+    bpy.ops.render.render(engine=OtherJobEngine.bl_idname, resolution=(8, 8), persistent=True)
+    results["a kept engine is not used for another engine"] = (
+        list(dict.fromkeys(name for name, *_ in RENDERED)), [JobEngine.bl_idname, OtherJobEngine.bl_idname])
+    results["render_job_free says it freed"] = (_bpy_hydra.render_job_free(scene), True)
+    results["render_job_stop without a render leaves no break"] = (_bpy_hydra.render_job_stop(), None)
+    bpy.utils.unregister_class(OtherJobEngine)
 
     # The next plain render is the scene's own again (Workbench: fast, no window).
     RENDERED.clear()

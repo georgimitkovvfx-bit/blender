@@ -108,8 +108,11 @@ void FinalEngine::render()
 
   update_render_result(width, height, view_layer->name);
   render_task_delegate_->unbind();
-  /* USDNODES: the render's depsgraph ends with it; the next render syncs its own first. */
+  /* USDNODES: the render's depsgraph ends with it, and the evaluated scene it owns; the next render syncs its own
+   * first (#Engine::stage_set read the freed scene's frame before that sync). */
   depsgraph_ = nullptr;
+  scene_ = nullptr;
+  context_ = nullptr;
 }
 
 const Object *FinalEngine::camera_object() const

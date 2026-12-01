@@ -6,6 +6,7 @@
  * \ingroup edrend
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
@@ -13,6 +14,7 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_math_base.hh"
+#include "BLI_set.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
 #include "BLI_time.hh"
@@ -206,13 +208,16 @@ static RenderJobOverride render_job_override_get(wmOperator *op)
   if (job.resolution[0] <= 0 || job.resolution[1] <= 0) {
     job.resolution[0] = job.resolution[1] = 0;
   }
-  /* `frames`: "1001-1010,1020" (USD Nodes plan 33 > C3). */
+  /* `frames`: "1001-1010,1020" (USD Nodes plan 33 > C3); a frame once, within Blender's range. */
+  Set<int> seen_frames;
   for (const std::string &text : render_job_list_split(RNA_string_get(op->ptr, "frames"))) {
     const size_t dash = text.find('-', 1); /* a leading '-' is a negative frame */
-    const int first = std::atoi(text.substr(0, dash).c_str());
-    const int last = dash == std::string::npos ? first : std::atoi(text.substr(dash + 1).c_str());
+    const int first = std::clamp(std::atoi(text.substr(0, dash).c_str()), MINAFRAME, MAXFRAME);
+    const int last = dash == std::string::npos ?
+                         first :
+                         std::clamp(std::atoi(text.substr(dash + 1).c_str()), MINAFRAME, MAXFRAME);
     for (int frame = first; frame <= last; frame++) {
-      if (!job.frames.contains(frame)) {
+      if (seen_frames.add(frame)) {
         job.frames.append(frame);
       }
     }

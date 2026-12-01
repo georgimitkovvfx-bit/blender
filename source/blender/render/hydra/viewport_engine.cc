@@ -275,6 +275,11 @@ gpu::Texture *DrawTexture::texture() const
 
 void ViewportEngine::render()
 {
+  /* USDNODES: a viewport whose update failed (an error in the engine's Python view_update) was never synced: nothing
+   * to draw (Engine::tasks read the scene it never got; the user's crash, USD Nodes plan 33 > G). */
+  if (scene_ == nullptr || depsgraph_ == nullptr) {
+    return;
+  }
   ViewSettings view_settings(context_);
   if (view_settings.width() * view_settings.height() == 0) {
     return;
