@@ -1982,6 +1982,13 @@ static void render_update_depsgraph(Render *re)
   BKE_scene_camera_switch_update(re->scene);
   DEG_evaluate_on_framechange(re->pipeline_depsgraph, BKE_scene_frame_get(scene));
   BKE_scene_update_sound(re->pipeline_depsgraph, re->main);
+
+  /* USDNODES: a render job's compositing, on the pipeline's evaluated scene (every compositing check
+   * of the pipeline reads it; the user's scene is not touched; USD Nodes plan 33 > C4). */
+  if (re->job_override.compositing != -1) {
+    Scene *scene_eval = DEG_get_evaluated_scene(re->pipeline_depsgraph);
+    SET_FLAG_FROM_TEST(scene_eval->r.scemode, re->job_override.compositing == 1, R_DOCOMP);
+  }
 }
 
 static void render_init_depsgraph(Render *re)

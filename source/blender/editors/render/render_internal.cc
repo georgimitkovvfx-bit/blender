@@ -218,6 +218,7 @@ static RenderJobOverride render_job_override_get(wmOperator *op)
     }
   }
   job.write_output = RNA_boolean_get(op->ptr, "write_output");
+  job.compositing = RNA_enum_get(op->ptr, "compositing");
   /* `view_layers`: "beauty,hero". */
   for (const std::string &name : render_job_list_split(RNA_string_get(op->ptr, "view_layers"))) {
     job.view_layers.append(name);
@@ -1202,6 +1203,19 @@ void RENDER_OT_render(wmOperatorType *ot)
                          true,
                          "Write Output",
                          "An animation writes the scene's output files (off: only the Render Result)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
+  static const EnumPropertyItem compositing_items[] = {
+      {-1, "SCENE", 0, "Scene", "The scene's Compositing setting"},
+      {0, "OFF", 0, "Off", "No compositing: the raw passes"},
+      {1, "ON", 0, "On", "The scene's compositor effects, even with the scene's Compositing off"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_enum(ot->srna,
+                      "compositing",
+                      compositing_items,
+                      -1,
+                      "Compositing",
+                      "Whether this render composites (instead of the scene's setting)");
   RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
   prop = RNA_def_string(ot->srna,
                         "view_layers",
