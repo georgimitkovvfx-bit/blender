@@ -158,6 +158,24 @@ def main():
     results["the scene's effects untouched"] = ([e.node_group.name for e in scene.compositor_effects],
                                                 ["Job Comp"])
     results["the next render: the scene's effects"] = (written_colour(compositing="ON"), (0, 1, 0))
+
+    # A job's own output (plan 33 > D3): the composite of each frame, to its own path and format; the scene's output
+    # path gets nothing.
+    scene.render.filepath = os.path.join(folder, "scene_out_")
+    output = os.path.join(folder, "job_out", "comp_####.png")
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8), compositing="ON", output=output)
+    still = os.path.join(folder, "job_out", f"comp_{scene.frame_current:04d}.png")
+    results["a still to the job's output"] = (os.path.isfile(still), True)
+    if os.path.isfile(still):
+        image = bpy.data.images.load(still)
+        results["the composite (green) in it"] = (tuple(round(v) for v in image.pixels[0:3]), (0, 1, 0))
+        bpy.data.images.remove(image)
+    bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="2-3",
+                          write_output=False, output=os.path.join(folder, "job_out", "anim_####.exr"))
+    results["an animation's frames to the job's output"] = (
+        sorted(n for n in os.listdir(os.path.join(folder, "job_out")) if n.startswith("anim_")),
+        ["anim_0002.exr", "anim_0003.exr"])
+    results["nothing to the scene's output"] = ([n for n in os.listdir(folder) if n.startswith("scene_out_")], [])
     scene.compositor_effects.remove(effect)
 
     # The next plain render is the scene's own again (Workbench: fast, no window).
