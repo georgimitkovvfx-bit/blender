@@ -66,6 +66,9 @@ static PyObject *engine_create_func(PyObject * /*self*/, PyObject *args)
         return nullptr;
       }
       delegate_settings[pxr::TfToken(key)] = get_setting_val(pyval);
+      if (PyErr_Occurred()) {
+        return nullptr;
+      }
     }
   }
 
@@ -182,6 +185,8 @@ static PyObject *engine_view_draw_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* A Python value as a render setting. On an error (a number too large, a string that is not
+ * UTF-8) the value is empty and the Python error is set: callers check `PyErr_Occurred()`. */
 static pxr::VtValue get_setting_val(PyObject *pyval)
 {
   pxr::VtValue val;
@@ -195,7 +200,10 @@ static pxr::VtValue get_setting_val(PyObject *pyval)
     val = PyFloat_AsDouble(pyval);
   }
   else if (PyUnicode_Check(pyval)) {
-    val = std::string(PyUnicode_AsUTF8(pyval));
+    const char *text = PyUnicode_AsUTF8(pyval);
+    if (text) {
+      val = std::string(text);
+    }
   }
   else if (PyTuple_Check(pyval) && ELEM(PyTuple_GET_SIZE(pyval), 3, 4)) {
     /* USDNODES: a colour or vector setting (e.g. Cycles' `cycles:integrator:preview_color`), feature
@@ -208,6 +216,9 @@ static pxr::VtValue get_setting_val(PyObject *pyval)
         return val;
       }
       values[i] = float(PyFloat_AsDouble(item));
+      if (PyErr_Occurred()) {
+        return val;
+      }
     }
     if (size == 3) {
       val = pxr::GfVec3f(values[0], values[1], values[2]);
@@ -238,7 +249,11 @@ static PyObject *engine_set_render_setting_func(PyObject * /*self*/, PyObject *a
   Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
 
   CLOG_DEBUG(LOG_HYDRA_RENDER, "Engine %p: %s", engine, key);
-  engine->set_render_setting(key, get_setting_val(pyval));
+  const pxr::VtValue value = get_setting_val(pyval);
+  if (PyErr_Occurred()) {
+    return nullptr;
+  }
+  engine->set_render_setting(key, value);
 
   Py_RETURN_NONE;
 }
@@ -344,8 +359,6 @@ static PyObject *engine_set_repr_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
-/* USDNODES: the render tags drawn and picked — USD's purposes: "geometry" (default), "render",
- * "proxy", "guide" (plan 29 › H). */
 /* USDNODES: a render setting's value for Python: a bool, a number, a string or a tuple of 3 / 4
  * numbers; nullptr for any other type. */
 static PyObject *setting_to_py(const pxr::VtValue &value)
@@ -391,22 +404,34 @@ static PyObject *engine_render_setting_descriptors_func(PyObject * /*self*/, PyO
   }
   const Engine *engine = static_cast<const Engine *>(PyLong_AsVoidPtr(pyengine));
   PyObject *list = PyList_New(0);
-  if (engine == nullptr) {
+  if (list == nullptr || engine == nullptr) {
     return list;
   }
   for (const pxr::HdRenderSettingDescriptor &descriptor : engine->render_setting_descriptors()) {
     PyObject *value = setting_to_py(descriptor.defaultValue);
     if (value == nullptr) {
+      /* A type Python cannot hold, or text that is not UTF-8: the setting is left out. */
+      PyErr_Clear();
       continue;
     }
     PyObject *item = Py_BuildValue(
         "(ssN)", descriptor.key.GetText(), descriptor.name.c_str(), value);
-    PyList_Append(list, item);
+    if (item == nullptr) {
+      PyErr_Clear(); /* a key or name that is not UTF-8 (`N` released `value`) */
+      continue;
+    }
+    const int appended = PyList_Append(list, item);
     Py_DECREF(item);
+    if (appended == -1) {
+      Py_DECREF(list);
+      return nullptr;
+    }
   }
   return list;
 }
 
+/* USDNODES: the render tags drawn and picked — USD's purposes: "geometry" (default), "render",
+ * "proxy", "guide" (plan 29 › H). */
 static PyObject *engine_set_render_tags_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pyengine, *pytags;
