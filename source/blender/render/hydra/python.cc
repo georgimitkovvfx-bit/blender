@@ -264,21 +264,28 @@ static PyObject *engine_set_render_setting_func(PyObject * /*self*/, PyObject *a
  * `pxr.UsdUtils.StageCache.Get().Insert(stage).ToLongInt()`; the engine keeps the stage alive. */
 static PyObject *engine_stage_set_func(PyObject * /*self*/, PyObject *args, PyObject *kwds)
 {
-  static const char *keywords[] = {
-      "engine", "key", "stage_cache_id", "root_matrix", "show_blender_scene", nullptr};
+  static const char *keywords[] = {"engine",
+                                   "key",
+                                   "stage_cache_id",
+                                   "root_matrix",
+                                   "show_blender_scene",
+                                   "draw_modes",
+                                   nullptr};
   PyObject *pyengine, *pymatrix = Py_None;
   char *key;
   long stage_cache_id;
   int show_blender_scene = 0;
+  int draw_modes = 1;
   if (!PyArg_ParseTupleAndKeywords(args,
                                    kwds,
-                                   "Osl|$Op:engine_stage_set",
+                                   "Osl|$Opp:engine_stage_set",
                                    const_cast<char **>(keywords),
                                    &pyengine,
                                    &key,
                                    &stage_cache_id,
                                    &pymatrix,
-                                   &show_blender_scene))
+                                   &show_blender_scene,
+                                   &draw_modes))
   {
     return nullptr;
   }
@@ -294,8 +301,11 @@ static PyObject *engine_stage_set_func(PyObject * /*self*/, PyObject *args, PyOb
   }
 
   Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
-  if (!engine->stage_set(
-          key, stage_cache_id, (pymatrix != Py_None) ? &matrix : nullptr, show_blender_scene != 0))
+  if (!engine->stage_set(key,
+                         stage_cache_id,
+                         (pymatrix != Py_None) ? &matrix : nullptr,
+                         show_blender_scene != 0,
+                         draw_modes != 0))
   {
     PyErr_Format(PyExc_ValueError,
                  "engine_stage_set: no stage with id %ld in pxr.UsdUtils.StageCache",
@@ -709,6 +719,7 @@ PyObject *BPyInit_hydra()
                            "viewport_looks",
                            "render_tags",
                            "pick_instancers",
+                           "stage_draw_modes",
                            "render_setting_vectors",
                            "engine_create_settings",
                            "render_setting_descriptors",

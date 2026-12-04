@@ -30,18 +30,26 @@ class StageScene {
   /* The stage's lights left out of this engine's render index (a viewport's look, plan 29 > H). */
   pxr::HdsiPrimTypePruningSceneIndexRefPtr light_pruning_;
   pxr::HdSceneIndexBaseRefPtr final_scene_index_;
+  bool draw_modes_;
   bool time_is_set_ = false;
 
  public:
-  /** The stage's prims appear in the render index below `prefix`. */
+  /** The stage's prims appear in the render index below `prefix`. Without `draw_modes` USD's model
+   * draw modes are ignored: prims drawn as boxes for one renderer are full geometry here. */
   StageScene(pxr::HdRenderIndex *render_index,
              const pxr::UsdStageRefPtr &stage,
-             const pxr::SdfPath &prefix);
+             const pxr::SdfPath &prefix,
+             bool draw_modes);
   ~StageScene();
 
   const pxr::UsdStageRefPtr &stage() const
   {
     return stage_;
+  }
+
+  bool draw_modes() const
+  {
+    return draw_modes_;
   }
 
   /** Where the stage's prims are in the render index. */

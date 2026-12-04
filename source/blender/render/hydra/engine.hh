@@ -101,11 +101,12 @@ class Engine {
 
   /* USDNODES: a kept stage (see stage_scene.hh). `stage_set` with a key in use replaces that
    * stage; false when the stage cache has no stage with this id. Without `show_blender_scene` only
-   * the stages are rendered. */
+   * the stages are rendered; without `draw_modes` model draw modes are ignored. */
   bool stage_set(const std::string &key,
                  long stage_cache_id,
                  const pxr::GfMatrix4d *root_matrix,
-                 bool show_blender_scene);
+                 bool show_blender_scene,
+                 bool draw_modes);
   void stage_remove(const std::string &key);
   bool stage_time(const std::string &key, double time_code);
   /* USDNODES: whether a kept stage's lights are rendered (a viewport's look, plan 29 > H); false

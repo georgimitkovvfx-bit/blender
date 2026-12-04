@@ -51,7 +51,8 @@ class StageTestEngine(bpy.types.HydraRenderEngine):
     def update(self, data, depsgraph):
         super().update(data, depsgraph)
         case = type(self).case
-        _bpy_hydra.engine_stage_set(self.engine_ptr, "test", case["id"], show_blender_scene=case.get("show", False))
+        _bpy_hydra.engine_stage_set(self.engine_ptr, "test", case["id"], show_blender_scene=case.get("show", False),
+                                    draw_modes=case.get("draw_modes", True))
         if "time" in case:
             _bpy_hydra.engine_stage_time(self.engine_ptr, "test", case["time"])
         if case.get("remove"):
@@ -135,6 +136,16 @@ def main():
     results["edited between two renders"] = (centre(id=stage_id, edit=move_away), "empty")
     translate.Set(Gf.Vec3d(0, 0, 0), 1)
     results["edited back"] = (centre(id=stage_id), "red")
+
+    # A prim drawn as its bounds (a box's uncoloured edges, its near corner at the centre) is full geometry without draw modes.
+    assert "stage_draw_modes" in _bpy_hydra.features
+    model = UsdGeom.ModelAPI.Apply(stage.GetPrimAtPath("/world/mover"))
+    model.CreateModelDrawModeAttr("bounds")
+    model.CreateModelApplyDrawModeAttr(True)
+    model.SetExtentsHint([Gf.Vec3f(-0.5), Gf.Vec3f(0.5)])
+    if StageTestEngine.bl_use_gpu_context:  # Storm draws the edges
+        results["draw mode bounds"] = (centre(id=stage_id), "grey")
+    results["draw modes ignored"] = (centre(id=stage_id, draw_modes=False), "red")
 
     failed = {name: result for name, result in results.items() if result[0] != result[1]}
     for name, (got, wanted) in results.items():

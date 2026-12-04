@@ -15,11 +15,13 @@ namespace blender::render::hydra {
 
 StageScene::StageScene(pxr::HdRenderIndex *render_index,
                        const pxr::UsdStageRefPtr &stage,
-                       const pxr::SdfPath &prefix)
-    : render_index_(render_index), stage_(stage), prefix_(prefix)
+                       const pxr::SdfPath &prefix,
+                       const bool draw_modes)
+    : render_index_(render_index), stage_(stage), prefix_(prefix), draw_modes_(draw_modes)
 {
   pxr::UsdImagingCreateSceneIndicesInfo info;
   info.stage = stage_;
+  info.addDrawModeSceneIndex = draw_modes_;
   info.overridesSceneIndexCallback = [this](const pxr::HdSceneIndexBaseRefPtr &input) {
     root_overrides_ = pxr::UsdImagingRootOverridesSceneIndex::New(input);
     return pxr::HdSceneIndexBaseRefPtr(root_overrides_);

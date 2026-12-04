@@ -222,7 +222,8 @@ void Engine::set_render_setting(const std::string &key, const pxr::VtValue &val)
 bool Engine::stage_set(const std::string &key,
                        const long stage_cache_id,
                        const pxr::GfMatrix4d *root_matrix,
-                       const bool show_blender_scene)
+                       const bool show_blender_scene,
+                       const bool draw_modes)
 {
   /* Python's `pxr` and Blender share one USD library, so a stage an add-on put into the stage
    * cache is the same object here. */
@@ -232,11 +233,16 @@ bool Engine::stage_set(const std::string &key,
     return false;
   }
   auto it = stages_.find(key);
-  if (it == stages_.end() || it->second->stage() != stage) {
+  if (it == stages_.end() || it->second->stage() != stage ||
+      it->second->draw_modes() != draw_modes)
+  {
     stages_.erase(key);
     const pxr::SdfPath prefix = pxr::SdfPath::AbsoluteRootPath().AppendElementString(
         pxr::TfMakeValidIdentifier("stage_" + key));
-    it = stages_.emplace(key, std::make_unique<StageScene>(render_index_.get(), stage, prefix))
+    it = stages_
+             .emplace(key,
+                      std::make_unique<StageScene>(
+                          render_index_.get(), stage, prefix, draw_modes))
              .first;
   }
   if (root_matrix) {
