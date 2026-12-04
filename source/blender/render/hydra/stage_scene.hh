@@ -17,6 +17,8 @@
 #include <pxr/usdImaging/usdImaging/selectionSceneIndex.h>
 #include <pxr/usdImaging/usdImaging/stageSceneIndex.h>
 
+#include "sample_scene_index.hh"
+
 namespace blender::render::hydra {
 
 class StageScene {
@@ -26,6 +28,7 @@ class StageScene {
   pxr::SdfPath prefix_;
   pxr::UsdImagingStageSceneIndexRefPtr stage_scene_index_;
   pxr::UsdImagingRootOverridesSceneIndexRefPtr root_overrides_;
+  pxr::BlenderSampleSceneIndexRefPtr samples_;
   pxr::UsdImagingSelectionSceneIndexRefPtr selection_scene_index_;
   /* The stage's lights left out of this engine's render index (a viewport's look, plan 29 > H). */
   pxr::HdsiPrimTypePruningSceneIndexRefPtr light_pruning_;
@@ -70,6 +73,9 @@ class StageScene {
 
   /** The prims the renderer highlights (their paths in the stage); none clears it. */
   void set_selection(const pxr::SdfPathVector &paths);
+
+  /** Point instancers drawn in part by this engine: their paths in the stage, and the share. */
+  void set_shares(const std::map<pxr::SdfPath, double> &shares);
 
   /** UsdImaging queues the stage's change notices: this applies them, before each render. */
   void apply_pending_updates();

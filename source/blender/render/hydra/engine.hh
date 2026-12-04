@@ -124,6 +124,9 @@ class Engine {
    * the stage; false when there is no stage with this key. Storm only: other render delegates
    * ignore it. */
   bool selection_set(const std::string &key, const pxr::SdfPathVector &paths);
+  /* USDNODES: point instancers of a kept stage drawn in part (#StageScene::set_shares); false when
+   * there is no stage with this key. */
+  bool stage_shares(const std::string &key, const std::map<pxr::SdfPath, double> &shares);
 
   /* USDNODES: what is under a pixel (plan 29 › C). `view` and `projection` are the camera's
    * (OpenGL conventions, as USD's matrices: row vectors), `x` / `y` the pixel from the lower left

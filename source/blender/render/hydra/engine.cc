@@ -315,6 +315,16 @@ void Engine::set_headlight(const bool enabled)
   }
 }
 
+bool Engine::stage_shares(const std::string &key, const std::map<pxr::SdfPath, double> &shares)
+{
+  auto it = stages_.find(key);
+  if (it == stages_.end()) {
+    return false;
+  }
+  it->second->set_shares(shares);
+  return true;
+}
+
 bool Engine::selection_set(const std::string &key, const pxr::SdfPathVector &paths)
 {
   auto it = stages_.find(key);

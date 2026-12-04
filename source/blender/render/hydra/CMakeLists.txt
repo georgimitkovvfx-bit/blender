@@ -103,6 +103,7 @@ set(SRC
   preview_engine.cc
   python.cc
   render_task_delegate.cc
+  sample_scene_index.cc
   stage_scene.cc
   vulkan_readback.cc
   viewport_engine.cc
@@ -115,6 +116,7 @@ set(SRC
   preview_engine.hh
   render_task_delegate.hh
   settings.hh
+  sample_scene_index.hh
   stage_scene.hh
   vulkan_readback.hh
   viewport_engine.hh

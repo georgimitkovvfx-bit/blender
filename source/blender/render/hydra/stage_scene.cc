@@ -24,7 +24,8 @@ StageScene::StageScene(pxr::HdRenderIndex *render_index,
   info.addDrawModeSceneIndex = draw_modes_;
   info.overridesSceneIndexCallback = [this](const pxr::HdSceneIndexBaseRefPtr &input) {
     root_overrides_ = pxr::UsdImagingRootOverridesSceneIndex::New(input);
-    return pxr::HdSceneIndexBaseRefPtr(root_overrides_);
+    samples_ = pxr::BlenderSampleSceneIndex::New(root_overrides_);
+    return pxr::HdSceneIndexBaseRefPtr(samples_);
   };
   const pxr::UsdImagingSceneIndices indices = pxr::UsdImagingCreateSceneIndices(info);
   stage_scene_index_ = indices.stageSceneIndex;
@@ -80,6 +81,13 @@ void StageScene::set_selection(const pxr::SdfPathVector &paths)
   selection_scene_index_->ClearSelection();
   for (const pxr::SdfPath &path : paths) {
     selection_scene_index_->AddSelection(path);
+  }
+}
+
+void StageScene::set_shares(const std::map<pxr::SdfPath, double> &shares)
+{
+  if (samples_) {
+    samples_->set_shares(shares);
   }
 }
 

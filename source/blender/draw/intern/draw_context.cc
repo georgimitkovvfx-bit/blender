@@ -1014,7 +1014,10 @@ static void foreach_obref_in_scene(
     /* Don't create duplis from temporary preview objects, object_duplilist_preview already takes
      * care of everything. (See #146194, #146211) */
     const bool is_preview_dupli = data_.dupli_parent && data_.dupli_object_current;
-    const bool process_duplis = instances_visible && !is_preview_dupli;
+    /* USDNODES: a viewport drawn by its own engine shows the add-on's stage, not Blender's
+     * instances: 100 000 of them cost each redraw 40 ms. */
+    const bool own_engine = v3d && ED_view3d_shading_has_own_engine(&v3d->shading);
+    const bool process_duplis = instances_visible && !is_preview_dupli && !own_engine;
 
     /* Fully hidden non-instancers don't need a predicate call: the iterator has nothing
      * to do with them. Skip them before invoking the predicate. */

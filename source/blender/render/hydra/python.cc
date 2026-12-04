@@ -618,6 +618,37 @@ static PyObject *engine_selection_set_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* USDNODES: point instancers of a kept stage drawn in part (plan 34 › G): {path: share}, the others
+ * whole. */
+static PyObject *engine_stage_shares_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pyengine, *pyshares;
+  char *key;
+  if (!PyArg_ParseTuple(args, "OsO!:engine_stage_shares", &pyengine, &key, &PyDict_Type, &pyshares)) {
+    return nullptr;
+  }
+  std::map<pxr::SdfPath, double> shares;
+  PyObject *pypath, *pyshare;
+  Py_ssize_t pos = 0;
+  while (PyDict_Next(pyshares, &pos, &pypath, &pyshare)) {
+    const char *text = PyUnicode_AsUTF8(pypath);
+    const double share = PyFloat_AsDouble(pyshare);
+    if (PyErr_Occurred()) {
+      return nullptr;
+    }
+    if (!pxr::SdfPath::IsValidPathString(text)) {
+      PyErr_Format(PyExc_ValueError, "engine_stage_shares: '%s' is not a prim path", text);
+      return nullptr;
+    }
+    shares[pxr::SdfPath(text)] = share;
+  }
+  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_shares(key, shares)) {
+    PyErr_Format(PyExc_KeyError, "engine_stage_shares: no stage '%s'", key);
+    return nullptr;
+  }
+  Py_RETURN_NONE;
+}
+
 /* USDNODES: ask the engine to make picking possible (plan 29 › C). Storm always can: True. Other
  * render delegates render their id AOVs from now on, which costs memory; False the first time —
  * the ids are in the image after the next draws — and True afterwards. */
@@ -678,6 +709,7 @@ static PyMethodDef methods[] = {
     {"engine_pick", engine_pick_func, METH_VARARGS, ""},
     {"engine_pick_enable", engine_pick_enable_func, METH_VARARGS, ""},
     {"engine_selection_set", engine_selection_set_func, METH_VARARGS, ""},
+    {"engine_stage_shares", engine_stage_shares_func, METH_VARARGS, ""}, /* USDNODES */
 
     {"cache_or_get_image_file", cache_or_get_image_file_func, METH_VARARGS, ""},
 
@@ -720,6 +752,7 @@ PyObject *BPyInit_hydra()
                            "render_tags",
                            "pick_instancers",
                            "stage_draw_modes",
+                           "stage_shares",
                            "render_setting_vectors",
                            "engine_create_settings",
                            "render_setting_descriptors",

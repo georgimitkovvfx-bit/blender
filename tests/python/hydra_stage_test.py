@@ -53,6 +53,8 @@ class StageTestEngine(bpy.types.HydraRenderEngine):
         case = type(self).case
         _bpy_hydra.engine_stage_set(self.engine_ptr, "test", case["id"], show_blender_scene=case.get("show", False),
                                     draw_modes=case.get("draw_modes", True))
+        if "shares" in case:
+            _bpy_hydra.engine_stage_shares(self.engine_ptr, "test", case["shares"])
         if "time" in case:
             _bpy_hydra.engine_stage_time(self.engine_ptr, "test", case["time"])
         if case.get("remove"):
@@ -146,6 +148,23 @@ def main():
     if StageTestEngine.bl_use_gpu_context:  # Storm draws the edges
         results["draw mode bounds"] = (centre(id=stage_id), "grey")
     results["draw modes ignored"] = (centre(id=stage_id, draw_modes=False), "red")
+
+    # Dense point instancers drawn in part: none of them with a share of 0 (Storm only asks for it).
+    assert "stage_shares" in _bpy_hydra.features
+    scattered = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(scattered, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(scattered, 1.0)
+    instancer = UsdGeom.PointInstancer.Define(scattered, "/scatter")
+    cube = UsdGeom.Cube.Define(scattered, "/scatter/cube")
+    cube.CreateSizeAttr(1.0)
+    cube.CreateDisplayColorAttr([Gf.Vec3f(1, 0, 0)])
+    instancer.CreatePrototypesRel().SetTargets(["/scatter/cube"])
+    instancer.CreateProtoIndicesAttr([0])
+    instancer.CreatePositionsAttr([(0, 0, 0)])
+    UsdLux.DomeLight.Define(scattered, "/dome").CreateIntensityAttr(1.0)
+    scattered_id = cache.Insert(scattered).ToLongInt()
+    results["scatter"] = (centre(id=scattered_id), "red")
+    results["none of the scatter"] = (centre(id=scattered_id, shares={"/scatter": 0.0}), "empty")
 
     failed = {name: result for name, result in results.items() if result[0] != result[1]}
     for name, (got, wanted) in results.items():
