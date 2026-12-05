@@ -328,6 +328,14 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
+  /* USDNODES: as invoke, one render at a time: the render below takes the scene's Render and
+   * replaces the job override a running job reads (USD Nodes plan 37 > B2). */
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (wm && WM_jobs_has_running(wm, scene, WM_JOB_TYPE_RENDER)) {
+    BKE_report(op->reports, RPT_ERROR, "A render is running");
+    return OPERATOR_CANCELLED;
+  }
+
   if (!RE_disable_save_output_allowed(is_animation, *scene, op->reports)) {
     return OPERATOR_CANCELLED;
   }

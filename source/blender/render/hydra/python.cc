@@ -32,6 +32,20 @@ template<typename T> T *pyrna_to_pointer(PyObject *pyobject, const StructRNA *rn
 
 static pxr::VtValue get_setting_val(PyObject *pyval);
 
+/* USDNODES: an engine handle from Python (`engine.engine_ptr`), or a TypeError: None or 0 was
+ * dereferenced (USD Nodes plan 37 > B3). */
+template<typename T> static T *engine_handle(PyObject *pyengine)
+{
+  void *pointer = PyLong_AsVoidPtr(pyengine);
+  if (pointer == nullptr) {
+    if (!PyErr_Occurred()) {
+      PyErr_SetString(PyExc_TypeError, "no engine (None or 0)");
+    }
+    return nullptr;
+  }
+  return static_cast<T *>(pointer);
+}
+
 static PyObject *engine_create_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pyengine, *pysettings = nullptr;
@@ -105,7 +119,10 @@ static PyObject *engine_free_func(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
 
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
   CLOG_DEBUG(LOG_HYDRA_RENDER, "Engine %p", engine);
   delete engine;
 
@@ -127,7 +144,10 @@ static PyObject *engine_update_func(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
 
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
   Depsgraph *depsgraph = pyrna_to_pointer<Depsgraph>(pydepsgraph, RNA_Depsgraph);
   bContext *context = pyrna_to_pointer<bContext>(pycontext, RNA_Context);
 
@@ -148,7 +168,10 @@ static PyObject *engine_render_func(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
 
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
 
   CLOG_DEBUG(LOG_HYDRA_RENDER, "Engine %p", engine);
 
@@ -173,7 +196,10 @@ static PyObject *engine_view_draw_func(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
 
-  ViewportEngine *engine = static_cast<ViewportEngine *>(PyLong_AsVoidPtr(pyengine));
+  ViewportEngine *engine = engine_handle<ViewportEngine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
   bContext *context = pyrna_to_pointer<bContext>(pycontext, RNA_Context);
 
   CLOG_DEBUG(LOG_HYDRA_RENDER, "Engine %p", engine);
@@ -247,7 +273,10 @@ static PyObject *engine_set_render_setting_func(PyObject * /*self*/, PyObject *a
     return nullptr;
   }
 
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
 
   CLOG_DEBUG(LOG_HYDRA_RENDER, "Engine %p: %s", engine, key);
   const pxr::VtValue value = get_setting_val(pyval);
@@ -300,13 +329,19 @@ static PyObject *engine_stage_set_func(PyObject * /*self*/, PyObject *args, PyOb
     matrix.Set(values);
   }
 
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
-  if (!engine->stage_set(key,
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  bool found;
+  Py_BEGIN_ALLOW_THREADS;
+  found = engine->stage_set(key,
                          stage_cache_id,
                          (pymatrix != Py_None) ? &matrix : nullptr,
                          show_blender_scene != 0,
-                         draw_modes != 0))
-  {
+                         draw_modes != 0);
+  Py_END_ALLOW_THREADS;
+  if (!found) {
     PyErr_Format(PyExc_ValueError,
                  "engine_stage_set: no stage with id %ld in pxr.UsdUtils.StageCache",
                  stage_cache_id);
@@ -322,7 +357,11 @@ static PyObject *engine_stage_remove_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "Os:engine_stage_remove", &pyengine, &key)) {
     return nullptr;
   }
-  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_remove(key);
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  engine->stage_remove(key);
   Py_RETURN_NONE;
 }
 
@@ -334,7 +373,11 @@ static PyObject *engine_stage_time_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "Osd:engine_stage_time", &pyengine, &key, &time_code)) {
     return nullptr;
   }
-  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_time(key, time_code)) {
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  if (!engine->stage_time(key, time_code)) {
     PyErr_Format(PyExc_KeyError, "engine_stage_time: no stage '%s'", key);
     return nullptr;
   }
@@ -350,7 +393,11 @@ static PyObject *engine_stage_lights_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "Osp:engine_stage_lights", &pyengine, &key, &enabled)) {
     return nullptr;
   }
-  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_lights(key, enabled)) {
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  if (!engine->stage_lights(key, enabled)) {
     PyErr_Format(PyExc_KeyError, "engine_stage_lights: no stage '%s'", key);
     return nullptr;
   }
@@ -366,7 +413,11 @@ static PyObject *engine_set_repr_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "Os:engine_set_repr", &pyengine, &repr)) {
     return nullptr;
   }
-  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->set_repr(repr);
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  engine->set_repr(repr);
   Py_RETURN_NONE;
 }
 
@@ -413,7 +464,10 @@ static PyObject *engine_render_setting_descriptors_func(PyObject * /*self*/, PyO
   if (!PyArg_ParseTuple(args, "O:engine_render_setting_descriptors", &pyengine)) {
     return nullptr;
   }
-  const Engine *engine = static_cast<const Engine *>(PyLong_AsVoidPtr(pyengine));
+  const Engine *engine = engine_handle<const Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
   PyObject *list = PyList_New(0);
   if (list == nullptr || engine == nullptr) {
     return list;
@@ -451,7 +505,10 @@ static PyObject *engine_viewport_aovs_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "OO!:engine_viewport_aovs", &pyengine, &PyDict_Type, &pyaovs)) {
     return nullptr;
   }
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
   if (engine == nullptr) {
     Py_RETURN_NONE;
   }
@@ -525,7 +582,11 @@ static PyObject *engine_set_render_tags_func(PyObject * /*self*/, PyObject *args
     tags.push_back(pxr::TfToken(text));
   }
   Py_DECREF(sequence);
-  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->set_render_tags(tags);
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  engine->set_render_tags(tags);
   Py_RETURN_NONE;
 }
 
@@ -537,7 +598,11 @@ static PyObject *engine_headlight_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "Op:engine_headlight", &pyengine, &enabled)) {
     return nullptr;
   }
-  static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->set_headlight(enabled);
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  engine->set_headlight(enabled);
   Py_RETURN_NONE;
 }
 
@@ -561,10 +626,17 @@ static PyObject *engine_pick_func(PyObject * /*self*/, PyObject *args)
     return nullptr;
   }
 
-  Engine *engine = static_cast<Engine *>(PyLong_AsVoidPtr(pyengine));
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
   Engine::PickResult result;
-  if (!engine->pick(pxr::GfMatrix4d(view), pxr::GfMatrix4d(projection), x, y, width, height, result))
-  {
+  bool picked;
+  Py_BEGIN_ALLOW_THREADS;
+  picked = engine->pick(
+      pxr::GfMatrix4d(view), pxr::GfMatrix4d(projection), x, y, width, height, result);
+  Py_END_ALLOW_THREADS;
+  if (!picked) {
     Py_RETURN_NONE;
   }
   /* USDNODES: the instancing levels, outermost first (feature "pick_instancers"). */
@@ -611,7 +683,11 @@ static PyObject *engine_selection_set_func(PyObject * /*self*/, PyObject *args)
     paths.push_back(pxr::SdfPath(text));
   }
   Py_DECREF(sequence);
-  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->selection_set(key, paths)) {
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  if (!engine->selection_set(key, paths)) {
     PyErr_Format(PyExc_KeyError, "engine_selection_set: no stage '%s'", key);
     return nullptr;
   }
@@ -642,7 +718,11 @@ static PyObject *engine_stage_shares_func(PyObject * /*self*/, PyObject *args)
     }
     shares[pxr::SdfPath(text)] = share;
   }
-  if (!static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->stage_shares(key, shares)) {
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  if (!engine->stage_shares(key, shares)) {
     PyErr_Format(PyExc_KeyError, "engine_stage_shares: no stage '%s'", key);
     return nullptr;
   }
@@ -658,7 +738,11 @@ static PyObject *engine_pick_enable_func(PyObject * /*self*/, PyObject *args)
   if (!PyArg_ParseTuple(args, "O:engine_pick_enable", &pyengine)) {
     return nullptr;
   }
-  return PyBool_FromLong(static_cast<Engine *>(PyLong_AsVoidPtr(pyengine))->pick_ids_enable());
+  Engine *engine = engine_handle<Engine>(pyengine);
+  if (engine == nullptr) {
+    return nullptr;
+  }
+  return PyBool_FromLong(engine->pick_ids_enable());
 }
 
 static PyObject *cache_or_get_image_file_func(PyObject * /*self*/, PyObject *args)
@@ -753,6 +837,7 @@ PyObject *BPyInit_hydra()
                            "pick_instancers",
                            "stage_draw_modes",
                            "stage_shares",
+                           "checked_handles",
                            "render_setting_vectors",
                            "engine_create_settings",
                            "render_setting_descriptors",
