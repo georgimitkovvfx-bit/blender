@@ -140,6 +140,7 @@ void ED_spacetype_usd_stage()
 
   st->spaceid = SPACE_USD_STAGE;
   STRNCPY(st->name, "USD Stage");
+  st->struct_size = sizeof(SpaceUSDStage);
 
   st->create = usd_stage_create;
   st->free = usd_stage_free;

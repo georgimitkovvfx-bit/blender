@@ -217,6 +217,16 @@ void RenderTaskDelegate::read_aov(pxr::TfToken const &aov_key, void *data)
     }
     buffer->Unmap();
   }
+  else if (pxr::HdGetComponentFormat(format) == pxr::HdFormatInt32) {
+    /* USDNODES: id AOVs (primId, instanceId, a renderer's own) as float values, as Blender's index
+     * passes: every reader of a render or viewport pass takes floats (plan 37 > A7). */
+    const int32_t *buf_data = static_cast<const int32_t *>(buffer->Map());
+    float *fdata = static_cast<float *>(data);
+    for (size_t i = 0; i < len; ++i) {
+      fdata[i] = float(buf_data[i]);
+    }
+    buffer->Unmap();
+  }
   else {
     BLI_assert_unreachable();
   }

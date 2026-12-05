@@ -223,6 +223,27 @@ static bool render_job_output_format(const Render *re,
   return true;
 }
 
+/* USDNODES: the file a render job's own output writes for `frame` (USD Nodes plan 33 > D3, plan 37 > A8):
+ * `#` is the frame; without one an animation's frame goes before the extension and a still keeps the
+ * name it was given (Blender's own path appends the digits after the extension: `beauty.exr0001`). */
+static void render_job_output_path(char *filepath,
+                                   const Render *re,
+                                   Main *bmain,
+                                   const int frame,
+                                   const bool animation)
+{
+  BLI_strncpy(filepath, re->job_override.output.c_str(), FILE_MAX);
+  BLI_path_abs(filepath, BKE_main_blendfile_path(bmain));
+  if (BLI_path_frame_check_chars(filepath)) {
+    BLI_path_frame(filepath, FILE_MAX, frame, 4);
+  }
+  else if (animation) {
+    char digits[16];
+    SNPRINTF(digits, "%04d", frame);
+    BLI_path_suffix(filepath, FILE_MAX, digits, "");
+  }
+}
+
 /* default callbacks, set in each new render */
 static void result_rcti_nothing(void * /*arg*/, RenderResult * /*rr*/) {}
 static void current_scene_nothing(void * /*arg*/, Scene * /*scene*/) {}
@@ -2137,7 +2158,9 @@ void RE_RenderFrame(Render *re,
     const bool should_write = (write_still || job_output) && !(re->flag & R_SKIP_WRITE);
     bool is_written = false;
     if (should_write && !G.is_break && job_output) {
-      is_written = do_write_image_or_movie(re, bmain, scene, 0, nullptr, true);
+      char filepath[FILE_MAX];
+      render_job_output_path(filepath, re, bmain, scene->r.cfra, false);
+      is_written = do_write_image_or_movie(re, bmain, scene, 0, filepath, true);
     }
     else if (should_write && !G.is_break) {
       if (BKE_imtype_is_movie(rd.im_format.imtype)) {
@@ -2382,27 +2405,16 @@ static bool do_write_image_or_movie(Render *re,
 
   ImageFormatData job_format;
   if (do_write_file && render_job_output_format(re, scene, job_format)) {
-    /* USDNODES: a render job's own output (USD Nodes plan 33 > D3). */
+    /* USDNODES: a render job's own output (USD Nodes plan 33 > D3); a still's file is named by its caller. */
     RE_AcquireResultImageViews(re, &rres);
-    const Vector<path_templates::Error> errors = BKE_image_path_from_imformat(
-        filepath,
-        re->job_override.output.c_str(),
-        BKE_main_blendfile_path(bmain),
-        nullptr,
-        scene->r.cfra,
-        &job_format,
-        false,
-        true,
-        nullptr);
-    if (errors.is_empty()) {
-      BLI_file_ensure_parent_dir_exists(filepath);
-      ok = BKE_image_render_write(re->reports, &rres, scene, true, filepath, &job_format, true);
+    if (filepath_override) {
+      STRNCPY(filepath, filepath_override);
     }
     else {
-      BKE_report_path_template_errors(
-          re->reports, RPT_ERROR, re->job_override.output.c_str(), errors);
-      ok = false;
+      render_job_output_path(filepath, re, bmain, scene->r.cfra, true);
     }
+    BLI_file_ensure_parent_dir_exists(filepath);
+    ok = BKE_image_render_write(re->reports, &rres, scene, true, filepath, &job_format, true);
     RE_ReleaseResultImageViews(re, &rres);
     BKE_image_format_free(&job_format);
   }
@@ -2790,8 +2802,8 @@ void RE_RenderAnim(Render *re,
     }
 
     if (G.is_break == true) {
-      /* remove touched file */
-      if (is_movie == false && do_write_file) {
+      /* remove touched file (USDNODES: only the scene's output path filled `filepath`, see above) */
+      if (is_movie == false && do_write_file && re->job_override.output.empty()) {
         if (rd.mode & R_TOUCH) {
           if (!is_multiview_name) {
             if (BLI_file_size(filepath) == 0) {
