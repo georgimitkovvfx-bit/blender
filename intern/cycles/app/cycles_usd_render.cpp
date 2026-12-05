@@ -156,9 +156,10 @@ const char *const kViewLayer = "ViewLayer";
 const char *const kIdAovs[] = {"primId", "instanceId"};
 
 struct Layer {
-  string pass;     /* Cycles pass name (the AOV name) */
-  string exr;      /* Blender's pass name */
-  string channels; /* one letter per channel */
+  string pass;        /* the AOV's name (stage_var) */
+  string exr;         /* Blender's pass name */
+  string channels;    /* one letter per channel */
+  string cycles_pass; /* the Cycles pass that holds it, when named differently */
 };
 
 /* Writes the full image when it is done: the beauty as plain RGBA, or every pass as a Blender-style multilayer EXR
@@ -325,7 +326,8 @@ class LayerOutputDriver : public OutputDriver {
     for (const Layer &layer : layers_) {
       const int count = int(layer.channels.size());
       vector<float> buffer(size_t(width) * height * count);
-      if (!tile.get_pass_pixels(layer.pass, count, buffer.data())) {
+      const string &pass = layer.cycles_pass.empty() ? layer.pass : layer.cycles_pass;
+      if (!tile.get_pass_pixels(pass, count, buffer.data())) {
         printf("CYCLES_USD_RENDER_NOTE no pixels for pass %s\n", layer.pass.c_str());
       }
       if (std::find(std::begin(kIdAovs), std::end(kIdAovs), layer.pass) != std::end(kIdAovs)) {
@@ -403,10 +405,63 @@ class LayerOutputDriver : public OutputDriver {
   bool written_ = false;
 };
 
+/* One render written to several files (`--products`, USD Nodes plan 33 > H2): a LayerOutputDriver each. */
+class MultiOutputDriver : public OutputDriver {
+ public:
+  explicit MultiOutputDriver(vector<unique_ptr<LayerOutputDriver>> drivers) : drivers_(std::move(drivers)) {}
+
+  void write_render_tile(const Tile &tile) override
+  {
+    for (const unique_ptr<LayerOutputDriver> &driver : drivers_) {
+      driver->write_render_tile(tile);
+    }
+  }
+
+  bool written() const
+  {
+    return std::all_of(drivers_.begin(), drivers_.end(), [](const auto &d) { return d->written(); });
+  }
+
+ private:
+  vector<unique_ptr<LayerOutputDriver>> drivers_;
+};
+
 /* The stage's RenderVars' source names (USD Nodes' Render Settings / Cycles AOV names), in product order. */
-vector<string> stage_aovs(const UsdStageRefPtr &stage, const UsdRenderSettings &settings)
+/* A RenderVar as husk binds it: what Cycles has a pass for by its source name; the others (shader AOVs, primvars, light
+ * path expressions) by the render var's name, with the source in the AOV settings. */
+struct StageVar {
+  string aov;
+  string source; /* empty: `aov` is the pass */
+  TfToken type;
+  bool value; /* one channel */
+};
+
+StageVar stage_var(const UsdRenderVar &var, const SdfPath &path)
 {
-  vector<string> names;
+  std::string source;
+  if (!var.GetSourceNameAttr().Get(&source)) {
+    source = path.GetName();
+  }
+  TfToken type, data_type;
+  var.GetSourceTypeAttr().Get(&type);
+  var.GetDataTypeAttr().Get(&data_type);
+  if (type == "primvar" && source == "st") { /* Karma's UV var: Cycles' own pass */
+    return {"uv", "", TfToken(), false};
+  }
+  const bool pass = kLayers.count(source) || string_startswith(source, "lightgroup_") ||
+                    string_startswith(source, "Crypto");
+  if (pass && type != "primvar" && type != "lpe") {
+    return {source, "", TfToken(), false};
+  }
+  return {path.GetName(),
+          source,
+          type,
+          data_type == "float" || data_type == "half" || data_type == "double" || data_type == "int"};
+}
+
+vector<StageVar> stage_vars(const UsdStageRefPtr &stage, const UsdRenderSettings &settings)
+{
+  vector<StageVar> names;
   if (!settings) {
     return names;
   }
@@ -420,16 +475,95 @@ vector<string> stage_aovs(const UsdStageRefPtr &stage, const UsdRenderSettings &
     }
     for (const SdfPath &varPath : vars) {
       const UsdRenderVar var(stage->GetPrimAtPath(varPath));
-      std::string source;
-      if (var && !var.GetSourceNameAttr().Get(&source)) {
-        source = varPath.GetName();
+      if (!var) {
+        continue;
       }
-      if (var && std::find(names.begin(), names.end(), source) == names.end()) {
-        names.push_back(source);
+      StageVar found = stage_var(var, varPath);
+      if (std::none_of(names.begin(), names.end(), [&](const StageVar &known) { return known.aov == found.aov; })) {
+        names.push_back(std::move(found));
       }
     }
   }
   return names;
+}
+
+/* A RenderProduct of the stage's settings (USD Nodes plan 33 > H2): its productName (frame tokens as husk's) and its
+ * RenderVars' source names, in order. */
+struct ProductSpec {
+  string name;
+  vector<string> aovs;
+};
+
+vector<ProductSpec> stage_products(const UsdStageRefPtr &stage, const UsdRenderSettings &settings)
+{
+  vector<ProductSpec> found;
+  if (!settings) {
+    return found;
+  }
+  SdfPathVector products;
+  settings.GetProductsRel().GetForwardedTargets(&products);
+  for (const SdfPath &productPath : products) {
+    const UsdRenderProduct product(stage->GetPrimAtPath(productPath));
+    TfToken name;
+    if (!product || !product.GetProductNameAttr().Get(&name) || name.IsEmpty()) {
+      continue;
+    }
+    ProductSpec spec{name.GetString(), {}};
+    SdfPathVector vars;
+    product.GetOrderedVarsRel().GetForwardedTargets(&vars);
+    for (const SdfPath &varPath : vars) {
+      const UsdRenderVar var(stage->GetPrimAtPath(varPath));
+      if (var) {
+        spec.aovs.push_back(stage_var(var, varPath).aov);
+      }
+    }
+    found.push_back(std::move(spec));
+  }
+  return found;
+}
+
+/* A productName with its frame: husk's tokens `$F4` / `$F` / `<F4>` / `<F>` / `%04d`. */
+string expand_product_name(const string &name, const double frame)
+{
+  const int number = int(std::lround(frame));
+  string result;
+  for (size_t i = 0; i < name.size();) {
+    size_t width = 0;
+    size_t end = i;
+    if (name.compare(i, 2, "$F") == 0) {
+      end = i + 2;
+      while (end < name.size() && std::isdigit((unsigned char)name[end])) {
+        end++;
+      }
+      width = end > i + 2 ? std::stoul(name.substr(i + 2, end - i - 2)) : 0;
+    }
+    else if (name.compare(i, 2, "<F") == 0 && name.find('>', i) != string::npos) {
+      const size_t close = name.find('>', i);
+      const string digits = name.substr(i + 2, close - i - 2);
+      if (std::all_of(digits.begin(), digits.end(), [](char c) { return std::isdigit((unsigned char)c); })) {
+        width = digits.empty() ? 0 : std::stoul(digits);
+        end = close + 1;
+      }
+    }
+    else if (name.compare(i, 2, "%0") == 0) {
+      size_t d = i + 2;
+      while (d < name.size() && std::isdigit((unsigned char)name[d])) {
+        d++;
+      }
+      if (d < name.size() && name[d] == 'd' && d > i + 2) {
+        width = std::stoul(name.substr(i + 2, d - i - 2));
+        end = d + 1;
+      }
+    }
+    if (end > i) {
+      result += string_printf("%0*d", int(width), number);
+      i = end;
+    }
+    else {
+      result += name[i++];
+    }
+  }
+  return result;
 }
 
 string cryptomatte_key(const string &layer, const char *key)
@@ -453,6 +587,7 @@ struct Options {
   string texture_cache_path; /* "" → ~/.cache/cycles_usd_render/tx (Windows: %LOCALAPPDATA%/cycles_usd_render/tx) */
   int texture_limit = -1;    /* pixels, 0 = none; -1 → the stage's cycles:texture_limit */
   bool skip_existing = false;
+  bool products = false; /* every RenderProduct to its own productName (USD Nodes plan 33 > H2) */
   bool prepare_textures = false;
   bool stats = false;
   bool cycles_defaults = false;
@@ -525,10 +660,24 @@ vector<double> parse_frames(const string &text)
   exit(2);
 }
 
+/* A frame whose files all exist (--skip-existing): the image, and with --products every product. */
+bool frame_written(const Options &o, const vector<ProductSpec> &products, const double frame)
+{
+  if (!o.image.empty() && !std::filesystem::exists(frame_path(o.image, frame))) {
+    return false;
+  }
+  for (const ProductSpec &product : products) {
+    if (!std::filesystem::exists(expand_product_name(product.name, frame))) {
+      return false;
+    }
+  }
+  return !o.image.empty() || !products.empty();
+}
+
 void usage()
 {
   printf(
-      "usage: cycles_usd_render <file.usd> <image (#### for the frame)> [--frames 1-24] [--camera /path]\n"
+      "usage: cycles_usd_render <file.usd> <image (#### for the frame)> [--products] [--frames 1-24] [--camera /path]\n"
       "         [--resolution 1280x720] [--samples N] [--device CPU|CUDA|OPTIX|CUDA+CPU|OPTIX+CPU] [--threads N] [--bvh auto|static|dynamic]\n"
       "         [--texture-cache off|on|auto] [--texture-cache-path DIR] [--texture-limit PIXELS]\n"
       "         [--skip-existing] [--prepare-textures] [--stats] [--cycles-defaults]\n"
@@ -536,7 +685,11 @@ void usage()
       "  image               .exr: linear, with the stage's passes; .png / .jpg: the beauty through Blender's colour\n"
       "                      management (--display / --view / --look / --exposure / --gamma, as Render > Color\n"
       "                      Management; --dither as Render > Output > Dither; --quality for JPEG)\n"
-      "  --skip-existing     frames whose image exists are not rendered again (resumable sequences, farm retries)\n"
+      "  --products          every RenderProduct of the stage's render settings to its own productName ($F4, <F4>,\n"
+      "                      %04d the frame; relative to the working directory, as husk), with its own RenderVars;\n"
+      "                      <image> then optional (also written: every pass)\n"
+      "  --skip-existing     frames whose image (with --products: every product) exists are not rendered again\n"
+      "                      (resumable sequences, farm retries)\n"
       "  --prepare-textures  make the .tx texture cache for the first frame and exit (before a farm render)\n"
       "  --stats             print Cycles' scene update times per frame (where the time goes)\n"
       "  --cycles-defaults   Cycles' own integrator defaults, not Blender's (bounces, filter glossy, adaptive)\n"
@@ -592,6 +745,9 @@ Options parse(int argc, const char **argv)
     else if (arg == "--texture-limit") {
       o.texture_limit = std::stoi(value());
     }
+    else if (arg == "--products") {
+      o.products = true;
+    }
     else if (arg == "--skip-existing") {
       o.skip_existing = true;
     }
@@ -641,11 +797,11 @@ Options parse(int argc, const char **argv)
   if (o.shaders && positional.empty()) {
     return o;
   }
-  if (positional.size() != 2) {
+  if (positional.size() != 2 && !(o.products && positional.size() == 1)) {
     usage();
   }
   o.usd = positional[0];
-  o.image = positional[1];
+  o.image = positional.size() > 1 ? positional[1] : "";
   return o;
 }
 
@@ -934,8 +1090,17 @@ int render(const Options &o)
    * Blender-style multilayer EXR; without them the beauty as plain RGBA. */
   vector<Layer> layers;
   bool multilayer = false;
-  vector<string> aovs = stage_aovs(stage, settings);
-  const bool beauty_only = aovs.empty() || (aovs.size() == 1 && aovs[0] == "color");
+  vector<StageVar> aovs = stage_vars(stage, settings);
+  const vector<ProductSpec> products = o.products ? stage_products(stage, settings) : vector<ProductSpec>();
+  if (o.products && products.empty()) {
+    fail("--products: the stage's render settings have no RenderProduct with a productName");
+  }
+  for (const ProductSpec &product : products) {
+    if (!string_endswith(string_to_lower(product.name), ".exr")) {
+      fail("--products writes .exr images: " + product.name);
+    }
+  }
+  const bool beauty_only = aovs.empty() || (aovs.size() == 1 && aovs[0].aov == "color");
   if (display_image && !beauty_only) {
     /* As Blender saves a PNG / JPEG: the combined pass only. */
     printf("CYCLES_USD_RENDER_NOTE the passes need an .exr image: %s gets the beauty only\n", o.image.c_str());
@@ -947,36 +1112,55 @@ int render(const Options &o)
     layers.push_back({"combined", "Combined", "RGBA"});
   }
   else {
-    if (std::find(aovs.begin(), aovs.end(), "color") == aovs.end()) {
-      aovs.insert(aovs.begin(), "color");
+    if (std::none_of(aovs.begin(), aovs.end(), [](const StageVar &var) { return var.aov == "color"; })) {
+      aovs.insert(aovs.begin(), {"color", "", TfToken(), false});
     }
     HdRenderPassAovBindingVector bindings;
-    for (const string &aov : aovs) {
-      Layer layer{aov, "", ""};
-      if (const auto known = kLayers.find(aov); known != kLayers.end()) {
+    for (const StageVar &var : aovs) {
+      const string &aov = var.aov;
+      Layer layer{aov, "", "", ""};
+      if (const auto known = kLayers.find(aov); var.source.empty() && known != kLayers.end()) {
         layer.exr = known->second.pass;
         layer.channels = known->second.channels;
       }
-      else if (string_startswith(aov, "lightgroup_")) {
+      else if (var.source.empty() && string_startswith(aov, "lightgroup_")) {
         layer.exr = "Combined_" + aov.substr(strlen("lightgroup_"));
         layer.channels = "RGBA";
       }
-      else if (string_startswith(aov, "Crypto")) {
+      else if (var.source.empty() && string_startswith(aov, "Crypto")) {
         layer.exr = aov;
         layer.channels = "rgba"; /* Cryptomatte's convention, as Blender writes it */
       }
       else {
-        printf("CYCLES_USD_RENDER_NOTE no Cycles pass for AOV '%s'\n", aov.c_str());
-        continue;
+        /* Karma's standard light path expressions are Cycles' passes holding the same light (session.cpp); a shader AOV
+         * or primvar is black where no material or geometry has it. */
+        const PassType type = var.type == "lpe" ? HdCyclesSession::GetPassType(TfToken("lpe:" + var.source)) :
+                                                  (var.value ? PASS_AOV_VALUE : PASS_AOV_COLOR);
+        if (type == PASS_NONE || string_startswith(var.source, "ray:") || var.source == "alpha") {
+          printf("CYCLES_USD_RENDER_NOTE no Cycles pass for AOV '%s'\n", var.source.c_str());
+          continue;
+        }
+        const int components = Pass::get_info(type).num_components;
+        layer.exr = var.type == "raw" || var.type.IsEmpty() ? var.source : aov;
+        layer.channels = components == 1 ? "X" : (components == 3 ? "RGB" : "RGBA");
       }
       HdRenderPassAovBinding binding;
       binding.aovName = TfToken(aov);
+      if (!var.source.empty()) {
+        binding.aovSettings[TfToken("sourceName")] = VtValue(var.source);
+        binding.aovSettings[TfToken("sourceType")] = VtValue(var.type);
+        binding.aovSettings[TfToken("dataType")] = VtValue(TfToken(var.value ? "float" : "color3f"));
+      }
       bindings.push_back(binding);
       layers.push_back(layer);
     }
-    static_cast<HdCyclesSession *>(delegate.GetRenderParam())->SyncAovBindings(bindings);
+    HdCyclesSession *const render_param = static_cast<HdCyclesSession *>(delegate.GetRenderParam());
+    render_param->SyncAovBindings(bindings);
+    for (Layer &layer : layers) {
+      layer.cycles_pass = render_param->GetPassName(TfToken(layer.pass));
+    }
     multilayer = true;
-    if (!string_endswith(string_to_lower(o.image), ".exr")) {
+    if (!o.image.empty() && !string_endswith(string_to_lower(o.image), ".exr")) {
       fail("the render settings ask for passes: the image must be .exr (a multilayer EXR)");
     }
   }
@@ -1122,8 +1306,10 @@ int render(const Options &o)
 
   for (const double frame : frames) {
     const double frame_started = time_dt();
-    if (o.skip_existing && !o.prepare_textures && std::filesystem::exists(frame_path(o.image, frame))) {
-      printf("CYCLES_USD_RENDER_SKIP frame %g (%s exists)\n", frame, frame_path(o.image, frame).c_str());
+    if (o.skip_existing && !o.prepare_textures && frame_written(o, products, frame)) {
+      printf("CYCLES_USD_RENDER_SKIP frame %g (%s exists)\n",
+             frame,
+             o.image.empty() ? "every product" : frame_path(o.image, frame).c_str());
       fflush(stdout);
       continue;
     }
@@ -1183,10 +1369,36 @@ int render(const Options &o)
       meta.emplace_back(cryptomatte_key(layer, "manifest"), manifest);
     }
 
-    const string image = frame_path(o.image, frame);
-    auto driver = make_unique<LayerOutputDriver>(
-        image, layers, multilayer, std::move(meta), display_image ? &display : nullptr);
-    const LayerOutputDriver *writer = driver.get();
+    const string image = o.image.empty() ? "" : frame_path(o.image, frame);
+    vector<string> written_files;
+    vector<unique_ptr<LayerOutputDriver>> drivers;
+    if (!image.empty()) {
+      drivers.push_back(make_unique<LayerOutputDriver>(
+          image, layers, multilayer, meta, display_image ? &display : nullptr));
+      written_files.push_back(image);
+    }
+    /* --products (USD Nodes plan 33 > H2): each product its own file, with its own RenderVars, from this render. */
+    for (const ProductSpec &product : products) {
+      vector<Layer> product_layers;
+      for (const string &aov : product.aovs) {
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const Layer &layer) {
+          return layer.pass == aov || (aov == "color" && layer.pass == "combined");
+        });
+        if (found != layers.end()) {
+          product_layers.push_back(*found);
+        }
+      }
+      if (product_layers.empty()) {
+        printf("CYCLES_USD_RENDER_NOTE product %s has no pass this render has\n", product.name.c_str());
+        continue;
+      }
+      const bool beauty_only = product_layers.size() == 1 && product_layers[0].exr == "Combined";
+      const string path = expand_product_name(product.name, frame);
+      drivers.push_back(make_unique<LayerOutputDriver>(path, product_layers, !beauty_only, meta, nullptr));
+      written_files.push_back(path);
+    }
+    auto driver = make_unique<MultiOutputDriver>(std::move(drivers));
+    const MultiOutputDriver *writer = driver.get();
     session->set_output_driver(std::move(driver));
     if (o.stats) {
       scene->enable_update_stats();
@@ -1199,7 +1411,11 @@ int render(const Options &o)
       scene->update_stats->clear();
     }
     if (!writer->written()) {
-      fail("the image was not written: " + image);
+      string files;
+      for (const string &file : written_files) {
+        files += (files.empty() ? "" : ", ") + file;
+      }
+      fail("an image was not written: " + files);
     }
     if (session->progress.get_cancel()) {
       fail("render cancelled: " + session->progress.get_cancel_message());
@@ -1223,7 +1439,9 @@ int render(const Options &o)
            frame,
            session->device->stats.mem_used >> 20,
            session->device->stats.mem_peak >> 20);
-    printf("CYCLES_USD_RENDER_OK %s\n", image.c_str());
+    for (const string &file : written_files) {
+      printf("CYCLES_USD_RENDER_OK %s\n", file.c_str());
+    }
     fflush(stdout);
   }
   /* Destroyed in reverse order: the render index (its prims leave the scene), the delegate, then the session. */
