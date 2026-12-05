@@ -7,17 +7,21 @@
 #include "device/device.h"
 #include "scene/devicescene.h"
 #include "scene/geometry.h"
+#include "scene/hair.h"
 #include "scene/integrator.h"
 #include "scene/object.h"
+#include "scene/pointcloud.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
 
 #include "util/hash.h"
 #include "util/set.h"
 #include "util/progress.h"
+#include "util/string.h"
 #include "util/tbb.h"
 
 #include <algorithm>
+#include <limits>
 #include <atomic>
 #include <cstring>
 #include <unordered_set>
@@ -192,7 +196,28 @@ bool InstanceExpansion::subtree_modified(const InstanceArray *array) const
   return false;
 }
 
-void InstanceExpansion::generate(Scene *scene, Progress & /*progress*/)
+bool InstanceExpansion::nested_now(const InstanceArray *array) const
+{
+  const auto found = placed_.find(array);
+  return found != placed_.end() && found->second.size() == 1 && found->second[0]->instance_root == array;
+}
+
+bool InstanceExpansion::nesting_changed(Scene *scene)
+{
+  const InstanceExpansion *expansion = find(scene);
+  if (!expansion || expansion->placed_.empty()) {
+    return false;
+  }
+  const bool nests = device_nests(scene);
+  for (const auto &[array, objects] : expansion->placed_) {
+    if (expansion->nested_now(array) != (nests && chain_nests(scene, array))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void InstanceExpansion::generate(Scene *scene, Progress &progress)
 {
   const bool nests = device_nests(scene);
   std::unordered_set<const InstanceArray *> inner;
@@ -212,13 +237,28 @@ void InstanceExpansion::generate(Scene *scene, Progress & /*progress*/)
   }
 
   for (const unique_ptr<InstanceArray> &array : arrays_) {
-    if (inner.count(array.get()) || !subtree_modified(array.get())) {
+    if (inner.count(array.get())) {
       continue;
+    }
+    /* Unmodified arrays too when the decision changed: the light tree turned off, OSL on, a shader made emissive or
+     * position-dependent (USD Nodes plan 37 > D4: the old nesting stayed, wrong light or volumes). */
+    const bool nest = nests && chain_nests(scene, array.get());
+    if (!subtree_modified(array.get()) && placed_.count(array.get()) && nested_now(array.get()) == nest) {
+      continue;
+    }
+    /* The kernel's flattened placement index is an int (KernelObjectInstance), an expanded object's index too
+     * (USD Nodes plan 37 > D3: past INT_MAX it read as "not nested" or shaded another placement). */
+    const size_t count = array->size() * placements_per_element(array.get());
+    if (count > size_t(std::numeric_limits<int>::max())) {
+      progress.set_error(string_printf("An instance array of %zu placements: more than Cycles can index (%d)",
+                                       count,
+                                       std::numeric_limits<int>::max()));
+      return;
     }
     vector<Object *> &made = placed_[array.get()];
 
     /* Nested: one object for the whole chain, which the kernel places (ADR 0082 › E2). */
-    if (nests && chain_nests(scene, array.get())) {
+    if (nest) {
       if (made.size() > 1) {
         scene->delete_nodes(std::set<Object *>(made.begin() + 1, made.end()), scene);
         made.resize(1);
@@ -241,7 +281,6 @@ void InstanceExpansion::generate(Scene *scene, Progress & /*progress*/)
 
     /* Every element of an array places the same objects: one slot range per element, filled in parallel. */
     const size_t per_element = placements_per_element(array.get());
-    const size_t count = array->size() * per_element;
     if (count < made.size()) {
       scene->delete_nodes(std::set<Object *>(made.begin() + count, made.end()), scene);
       made.resize(count);
@@ -335,13 +374,33 @@ uint64_t InstanceExpansion::kernel_features(const Scene *scene, const bool use_m
     return 0;
   }
   uint64_t features = device_nests(scene) ? KERNEL_FEATURE_INSTANCE_NESTING : 0;
-  if (use_motion) {
-    for (const unique_ptr<InstanceArray> &array : expansion->arrays_) {
-      if (array->steps.size() > 1) {
-        /* Moving levels: OptiX's pipeline needs motion even when no object moves itself. */
-        features |= KERNEL_FEATURE_OBJECT_MOTION;
-        break;
-      }
+  for (const unique_ptr<InstanceArray> &array : expansion->arrays_) {
+    if (use_motion && array->steps.size() > 1) {
+      /* Moving levels: OptiX's pipeline needs motion even when no object moves itself. */
+      features |= KERNEL_FEATURE_OBJECT_MOTION;
+    }
+    /* The prototypes are outside the scene's objects, which the scene's features come from (USD Nodes plan 37 >
+     * D5: in a render that syncs once, a curve-only or moving prototype lost its curves or motion on OptiX). */
+    const Object *prototype = array->object;
+    const Geometry *geom = prototype ? prototype->get_geometry() : nullptr;
+    if (!geom) {
+      continue;
+    }
+    if (use_motion && (prototype->use_motion() || geom->get_use_motion_blur())) {
+      features |= KERNEL_FEATURE_OBJECT_MOTION;
+    }
+    if (geom->is_hair()) {
+      features |= static_cast<const Hair *>(geom)->curve_shape == CURVE_RIBBON ? KERNEL_FEATURE_HAIR_RIBBON :
+                                                                                 KERNEL_FEATURE_HAIR_THICK;
+    }
+    else if (geom->is_pointcloud()) {
+      features |= KERNEL_FEATURE_POINTCLOUD;
+    }
+    if (prototype->has_light_linking()) {
+      features |= KERNEL_FEATURE_LIGHT_LINKING;
+    }
+    if (prototype->has_shadow_linking()) {
+      features |= KERNEL_FEATURE_SHADOW_LINKING;
     }
   }
   return features;
@@ -639,6 +698,41 @@ bool InstanceExpansion::update_transforms(const vector<BuiltObject> &now, Device
   return true;
 }
 
+static bool emissive(const Object *object)
+{
+  for (const Node *node : object->get_geometry()->get_used_shaders()) {
+    if (static_cast<const Shader *>(node)->emission_sampling != EMISSION_SAMPLING_NONE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void InstanceExpansion::device_update_emitters(DeviceScene *dscene, Scene *scene)
+{
+  if (dscene->object_instance.size() < scene->objects.size()) {
+    return; /* no instance tables (no nested object) */
+  }
+  KernelObjectInstance *placed = dscene->object_instance.data();
+  size_t num_instance_lights = 0;
+  bool changed = false;
+  for (Object *object : scene->objects) {
+    int offset = -1;
+    if (object->instance_root && object->get_geometry() && emissive(object)) {
+      offset = int(num_instance_lights);
+      num_instance_lights += num_placements(object);
+    }
+    if (object->instance_light_offset != offset || placed[object->index].light_offset != offset) {
+      object->instance_light_offset = offset;
+      placed[object->index].light_offset = offset;
+      changed = true;
+    }
+  }
+  if (changed) {
+    dscene->object_instance.copy_to_device();
+  }
+}
+
 void InstanceExpansion::device_update(DeviceScene *dscene, Scene *scene)
 {
   InstanceExpansion *const expansion = find(scene);
@@ -658,7 +752,6 @@ void InstanceExpansion::device_update(DeviceScene *dscene, Scene *scene)
   vector<float> dupli;
   vector<uint> placement_random_ids;
   object_instance[0] = {-1, 0, 0, -1, -1, {0, 0, 0}};
-  size_t num_instance_lights = 0;
   vector<Transform> inverse_transforms;
   vector<DecomposedTransform> motion;
   vector<KernelInstanceAttribute> attributes;
@@ -693,7 +786,13 @@ void InstanceExpansion::device_update(DeviceScene *dscene, Scene *scene)
         }
         object->instance_attribute_refs.push_back({attribute.name, int(attributes.size()), attribute.width});
         attributes.push_back({level, attribute.width, int(attribute_values.size()), 0});
-        attribute_values.insert(attribute_values.end(), attribute.values.begin(), attribute.values.end());
+        /* The kernel reads `width` values at each element's index: exactly that many per element, a host's short
+         * array padded with 0 (as an expanded copy without the value reads), never read past its end (USD Nodes
+         * plan 37 > D8). */
+        const size_t count = size_t(attribute.width) * chain[level]->size();
+        const size_t given = std::min(count, attribute.values.size());
+        attribute_values.insert(attribute_values.end(), attribute.values.begin(), attribute.values.begin() + given);
+        attribute_values.resize(attribute_values.size() + (count - given), 0.0f);
       }
     }
     for (const ParamValue &attribute : object->attributes) {
@@ -784,18 +883,9 @@ void InstanceExpansion::device_update(DeviceScene *dscene, Scene *scene)
       levels[l - 1].stride = levels[l].stride * std::max(levels[l].count, 1u);
     }
     placed.num_levels = int(levels.size() - first);
-
-    /* An emissive one has an emitter per placement in the light tree. */
-    bool emissive = false;
-    for (const Node *node : object->get_geometry()->get_used_shaders()) {
-      emissive |= static_cast<const Shader *>(node)->emission_sampling != EMISSION_SAMPLING_NONE;
-    }
-    if (emissive) {
-      placed.light_offset = int(num_instance_lights);
-      object->instance_light_offset = int(num_instance_lights);
-      num_instance_lights += num_placements(object);
-    }
   }
+  /* An emissive one has an emitter per placement in the light tree. */
+  device_update_emitters(dscene, scene);
   dscene->object_instance.copy_to_device();
 
   /* Never empty: the kernel's arrays must exist. */
