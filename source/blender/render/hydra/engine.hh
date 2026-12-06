@@ -171,13 +171,6 @@ class Engine {
 
  protected:
   void stages_apply_pending_updates();
-  /* USDNODES: a stage set while this is true stays out of the render index until
-   * #stages_insert_held (plan 37 > H13). */
-  virtual bool holds_new_stages() const
-  {
-    return false;
-  }
-  void stages_insert_held();
   virtual const Object *camera_object() const = 0;
 
   float renderer_percent_done();

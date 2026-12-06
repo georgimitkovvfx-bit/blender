@@ -44,8 +44,6 @@ class ViewportEngine : public Engine {
   DrawTexture draw_texture_;
   /* USDNODES: Storm's image on Vulkan (plan 29 › B). */
   VulkanReadback vulkan_readback_;
-  /* USDNODES: the first frame was executed (#holds_new_stages). */
-  bool rendered_ = false;
 
  public:
   using Engine::Engine;
@@ -55,11 +53,13 @@ class ViewportEngine : public Engine {
 
  protected:
   const Object *camera_object() const override;
-  bool holds_new_stages() const override;
   void notify_status(float progress, const std::string &info, const std::string &status) override;
 
  private:
   void write_viewport_compositor_passes(GPURenderTaskDelegate *gpu_task);
+  /* USDNODES: Storm's images cleared before a frame (Vulkan; plan 37 > H13). False while they do not
+   * exist yet. */
+  bool clear_storm_aovs();
 };
 
 }  // namespace blender::render::hydra

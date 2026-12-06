@@ -7,9 +7,12 @@
 
 #include <pxr/base/gf/camera.h>
 #include <pxr/imaging/glf/drawTarget.h>
+#include <pxr/imaging/hd/aov.h>
+#include <pxr/imaging/hgi/graphicsCmds.h>
+#include <pxr/imaging/hgi/graphicsCmdsDesc.h>
+#include <pxr/imaging/hgi/hgi.h>
+#include <pxr/imaging/hgi/texture.h>
 #include <pxr/usd/usdGeom/camera.h>
-
-#include <algorithm>
 
 #include "DNA_camera_types.h"
 #include "DNA_scene_types.h"
@@ -276,13 +279,55 @@ gpu::Texture *DrawTexture::texture() const
   return texture_;
 }
 
-bool ViewportEngine::holds_new_stages() const
+bool ViewportEngine::clear_storm_aovs()
 {
-  /* USDNODES: Storm on Vulkan renders nothing ever, not even its clear, when its first frame
-   * already holds meshes with GeomSubsets (USD 26.08; USD Nodes plan 37 > H13). After one frame
-   * without them it draws them: until then a new stage waits outside the render index. */
-  return !rendered_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
-         render_delegate_name_ == "HdStormRendererPlugin";
+  /* USDNODES: Storm on Vulkan never clears the images it renders into: Blender clears its own
+   * framebuffer only on OpenGL (#GPURenderTaskDelegate). A new image's depth is 0 there, every
+   * surface fails the depth test and the viewport stays empty; later every frame drew over the last
+   * (moving, the stage left a trail). Each image is cleared here, the multisampled one Storm draws
+   * into and the one it resolves to. */
+  bool any = false;
+  for (const pxr::TfToken &aov : {pxr::HdAovTokens->color, pxr::HdAovTokens->depth}) {
+    pxr::HdRenderBuffer *buffer = render_task_delegate_->get_aov_buffer(aov);
+    if (buffer == nullptr) {
+      continue;
+    }
+    for (const bool multi_sampled : {true, false}) {
+      if (multi_sampled && !buffer->IsMultiSampled()) {
+        continue;
+      }
+      const pxr::VtValue resource = buffer->GetResource(multi_sampled);
+      if (!resource.IsHolding<pxr::HgiTextureHandle>()) {
+        continue;
+      }
+      const pxr::HgiTextureHandle texture = resource.UncheckedGet<pxr::HgiTextureHandle>();
+      if (!texture) {
+        continue;
+      }
+      const pxr::HgiTextureDesc &texture_desc = texture->GetDescriptor();
+      const bool is_depth = texture_desc.usage & pxr::HgiTextureUsageBitsDepthTarget;
+      pxr::HgiAttachmentDesc attachment;
+      attachment.format = texture_desc.format;
+      attachment.usage = texture_desc.usage;
+      attachment.loadOp = pxr::HgiAttachmentLoadOpClear;
+      attachment.storeOp = pxr::HgiAttachmentStoreOpStore;
+      attachment.clearValue = is_depth ? pxr::GfVec4f(1.0f, 0.0f, 0.0f, 0.0f) :
+                                         pxr::GfVec4f(0.0f);
+      pxr::HgiGraphicsCmdsDesc desc;
+      if (is_depth) {
+        desc.depthAttachmentDesc = attachment;
+        desc.depthTexture = texture;
+      }
+      else {
+        desc.colorAttachmentDescs.push_back(attachment);
+        desc.colorTextures.push_back(texture);
+      }
+      pxr::HgiGraphicsCmdsUniquePtr commands = hgi_->CreateGraphicsCmds(desc);
+      hgi_->SubmitCmds(commands.get());
+      any = true;
+    }
+  }
+  return any;
 }
 
 void ViewportEngine::render()
@@ -326,18 +371,13 @@ void ViewportEngine::render()
   render_task_delegate_->bind();
 
   auto t = tasks();
-  if (!rendered_) {
-    /* USDNODES: Storm on Vulkan's first frame without the stages (#holds_new_stages), then with
-     * them in the same draw. */
-    rendered_ = true;
-    if (std::any_of(stages_.begin(), stages_.end(), [](const auto &item) {
-          return !item.second->inserted();
-        }))
-    {
-      engine_->Execute(render_index_.get(), &t);
-      stages_insert_held();
-      t = tasks();
-    }
+  if (hgi_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+      render_delegate_name_ == "HdStormRendererPlugin" && !clear_storm_aovs())
+  {
+    /* The first frame makes the images: once more, cleared. */
+    engine_->Execute(render_index_.get(), &t);
+    clear_storm_aovs();
+    t = tasks();
   }
   engine_->Execute(render_index_.get(), &t);
 
