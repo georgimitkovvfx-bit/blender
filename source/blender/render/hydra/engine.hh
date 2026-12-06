@@ -71,7 +71,6 @@ class Engine {
    * prims. */
   pxr::HdxSelectionTrackerSharedPtr selection_tracker_;
   pxr::SdfPath selection_task_id_;
-  std::set<std::string> stages_with_selection_;
   std::unique_ptr<pxr::HdEngine> engine_;
 
   /* USDNODES: stages kept by an add-on, by its key (plan 29 › A). Declared after the render index:

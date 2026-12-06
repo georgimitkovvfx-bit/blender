@@ -264,7 +264,6 @@ bool Engine::stage_set(const std::string &key,
 void Engine::stage_remove(const std::string &key)
 {
   stages_.erase(key);
-  stages_with_selection_.erase(key);
   if (stages_.empty()) {
     /* Blender's scene again, from the next sync on. */
     show_blender_scene_ = true;
@@ -332,12 +331,6 @@ bool Engine::selection_set(const std::string &key, const pxr::SdfPathVector &pat
     return false;
   }
   it->second->set_selection(paths);
-  if (paths.empty()) {
-    stages_with_selection_.erase(key);
-  }
-  else {
-    stages_with_selection_.insert(key);
-  }
   return true;
 }
 
@@ -498,7 +491,10 @@ pxr::HdTaskSharedPtrVector Engine::tasks()
     }
     res.push_back(light_tasks_delegate_->simple_task());
   }
-  if (selection_tracker_ && !stages_with_selection_.empty()) {
+  /* USDNODES: every frame, also with nothing selected: left out once the selection was emptied, the task never
+   * handed Storm the empty selection, and the last one stayed tinted (seen on MaterialX surfaces, 2026-12-06). With
+   * nothing selected it has nothing to do. */
+  if (selection_tracker_) {
     res.push_back(render_index_->GetTask(selection_task_id_));
   }
   res.push_back(render_task_delegate_->task());
