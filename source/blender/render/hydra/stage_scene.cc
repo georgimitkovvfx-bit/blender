@@ -16,7 +16,8 @@ namespace blender::render::hydra {
 StageScene::StageScene(pxr::HdRenderIndex *render_index,
                        const pxr::UsdStageRefPtr &stage,
                        const pxr::SdfPath &prefix,
-                       const bool draw_modes)
+                       const bool draw_modes,
+                       const bool insert)
     : render_index_(render_index), stage_(stage), prefix_(prefix), draw_modes_(draw_modes)
 {
   pxr::UsdImagingCreateSceneIndicesInfo info;
@@ -39,13 +40,26 @@ StageScene::StageScene(pxr::HdRenderIndex *render_index,
           pxr::HdRetainedTypedSampledDataSource<pxr::TfTokenVector>::New(light_types)));
   light_pruning_->SetEnabled(false);
   final_scene_index_ = light_pruning_;
+  if (insert) {
+    this->insert();
+  }
+}
+
+void StageScene::insert()
+{
+  if (inserted_) {
+    return;
+  }
   /* Prefixed, so that several stages and Blender's own scene never share a path. */
   render_index_->InsertSceneIndex(final_scene_index_, prefix_);
+  inserted_ = true;
 }
 
 StageScene::~StageScene()
 {
-  render_index_->RemoveSceneIndex(final_scene_index_);
+  if (inserted_) {
+    render_index_->RemoveSceneIndex(final_scene_index_);
+  }
 }
 
 void StageScene::set_root_transform(const pxr::GfMatrix4d &matrix)
