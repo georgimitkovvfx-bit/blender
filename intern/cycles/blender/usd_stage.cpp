@@ -41,6 +41,7 @@
 #  include "DNA_scene_types.h"
 
 #  include <algorithm>
+#  include <exception>
 #  include <array>
 #  include <map>
 #  include <set>
@@ -328,9 +329,22 @@ void BlenderSync::sync_usd_stage(blender::Depsgraph &b_depsgraph,
         session_, PXR_NS::UsdStage::Open(layer, PXR_NS::UsdStage::LoadAll));
   }
   const size_t objects_before = scene->objects.size();
-  usd_stage_->stage_scene->sync(frame);
-  usd_stage_->has_prim_links = apply_proxy_light_links(
-      b_depsgraph, usd_stage_->stage_scene->stage(), scene, usd_stage_->has_prim_links);
+  /* USD reports misuse with C++ exceptions (a prim read after it expired: 2026-12-01, a Geometry Nodes scatter of a
+   * proxy edited in a Cycles viewport, USD Nodes plan 37 > H14); one escaping here ends Blender. The proxies are
+   * dropped instead and made anew from the layer on the next sync. */
+  try {
+    usd_stage_->stage_scene->sync(frame);
+    usd_stage_->has_prim_links = apply_proxy_light_links(
+        b_depsgraph, usd_stage_->stage_scene->stage(), scene, usd_stage_->has_prim_links);
+  }
+  catch (const std::exception &error) {
+    LOG_WARNING << "USD proxies: sync of " << identifier << " failed, made anew next sync: " << error.what();
+    if (usd_stage_->has_prim_links) {
+      restore_light_links(b_depsgraph, scene);
+    }
+    free_usd_stage();
+    return;
+  }
   LOG_DEBUG << "USD proxies: synced " << identifier << " at frame " << frame << ", scene objects "
            << objects_before << " -> " << scene->objects.size() << ", geometry " << scene->geometry.size();
 }
