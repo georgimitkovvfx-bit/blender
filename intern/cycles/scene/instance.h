@@ -22,6 +22,7 @@
 CCL_NAMESPACE_BEGIN
 
 class DeviceScene;
+class Geometry;
 class InstanceGroup;
 class Object;
 
@@ -30,6 +31,11 @@ struct InstanceAttribute {
   ustring name;
   int width = 1;
   vector<float> values;
+
+  bool operator==(const InstanceAttribute &other) const
+  {
+    return name == other.name && width == other.width && values == other.values;
+  }
 };
 
 class InstanceArray {
@@ -65,6 +71,18 @@ class InstanceArray {
 
   /* After changing anything above: the root arrays placing it are expanded again. */
   bool modified = true;
+  /* Set by generate() when it was modified, never the same for two states of any array: what a device built from the
+   * array is kept while it stays (USD Nodes plan 34 › G). */
+  uint64_t revision = 0;
+
+  /* chain_bounds' last result for this revision, around a child with these bounds and (innermost) transform. */
+  struct Bounds {
+    uint64_t revision = 0;
+    BoundBox child = BoundBox::empty;
+    Transform object_tfm;
+    BoundBox all = BoundBox::empty;
+  };
+  mutable Bounds bounds;
 };
 
 class InstanceGroup {
@@ -127,6 +145,15 @@ class InstanceExpansion : public Procedural {
    * nested objects (Object::instance_root), every object's entry. Called by the object manager. */
   static void device_update(DeviceScene *dscene, Scene *scene);
 
+  /* Where each emissive nested object's emitters (one per placement) are in the light tree's table:
+   * Object::instance_light_offset and the kernel's object_instance light_offset. By the object manager with the
+   * instance tables, and by the light manager before it writes the emitters: a shader edit that turns emission on
+   * or off updates no object (USD Nodes plan 37 > A3: they were written before the table). */
+  static void device_update_emitters(DeviceScene *dscene, Scene *scene);
+  /* Whether an array is placed otherwise than it should be now (nested or expanded): the scene's conditions changed
+   * without the arrays (the light tree, OSL, a shader's emission or volume). The scene tags the procedural then. */
+  static bool nesting_changed(Scene *scene);
+
   /* Kernel features of the scene's instance arrays, before they are expanded (kernels load before procedurals
    * generate): INSTANCE_NESTING when the device may trace some nested, OBJECT_MOTION when an array moves. */
   static uint64_t kernel_features(const Scene *scene, bool use_motion);
@@ -145,12 +172,39 @@ class InstanceExpansion : public Procedural {
                              size_t &used);
   static void place(Object *prototype, bool keep_color, const vector<Level> &chain, Object *object);
   bool subtree_modified(const InstanceArray *array) const;
+  /* Placed as one nested object (else expanded, or not placed yet). */
+  bool nested_now(const InstanceArray *array) const;
 
   /* Nested instancing (USD Nodes ADR 0082 › E2): whether the device traces instance arrays itself, and whether a root
    * array's chain is one it can trace (else its placements are made as objects). */
   static bool device_nests(const Scene *scene);
   static bool chain_nests(const Scene *scene, const InstanceArray *root);
   static const Object *chain_prototype(const InstanceArray *root);
+
+  /* What the kernel's instance tables were made from. An update that only moves elements or objects (an object dragged
+   * beside a forest) writes their transforms into the tables that are there: making them all again took 0.14 s for
+   * 700 000 placements. */
+  struct BuiltLevel {
+    const InstanceArray *array;
+    uint64_t revision;
+    size_t count;
+    bool keep_color;
+    bool transforms_only; /* no motion, colours, attributes or ids of its own */
+  };
+  struct BuiltObject {
+    const Object *object;
+    const Geometry *geometry;
+    int index;
+    int levels_offset;
+    bool emissive;
+    bool instance_id;
+    Transform tfm;
+    vector<BuiltLevel> levels;
+  };
+  static vector<BuiltObject> describe(const Scene *scene);
+  bool update_transforms(const vector<BuiltObject> &now, DeviceScene *dscene, const Scene *scene);
+  vector<BuiltObject> built_;
+  size_t built_num_objects_ = 0;
 
   vector<unique_ptr<InstanceArray>> arrays_;
   vector<unique_ptr<InstanceGroup>> groups_;

@@ -17,6 +17,7 @@ Needs OpenImageIO's and numpy's Python modules: those of the precompiled librari
 
 import argparse
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -255,20 +256,20 @@ class Renderer:
                                             + chunk(b"IDAT", zlib.compress(grey)) + chunk(b"IEND", b""))
 
     def __call__(self, name: str, usda: str, size=(48, 48), samples=32, camera_path="/world/cam", channel="",
-                 extra=()):
-        """Linear RGB pixels (rows top down) of the stage; with ``channel`` (as "Depth.Z"), that channel of the
+                 extra=(), frames="1"):
+        """Linear RGB pixels (rows top down) of the stage, of the last of ``frames`` (one session renders them all); with ``channel`` (as "Depth.Z"), that channel of the
         multilayer EXR the stage's RenderVars ask for."""
         import numpy as np
         import OpenImageIO as oiio
 
         usd = self.folder / f"{name}.usda"
         usd.write_text(usda)
-        command = [self.path, str(usd), str(self.folder / f"{name}.####.exr"), "--frames", "1",
+        command = [self.path, str(usd), str(self.folder / f"{name}.####.exr"), "--frames", frames,
                    "--resolution", f"{size[0]}x{size[1]}", "--samples", str(samples), "--camera", camera_path,
                    "--device", self.device, *extra]
         result = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False)
         self.output = result.stdout
-        image = self.folder / f"{name}.0001.exr"
+        image = self.folder / f"{name}.{int(frames.split('-')[-1]):04d}.exr"
         if not image.is_file():
             raise AssertionError(f"{name}: no image\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
         buffer = oiio.ImageBuf(str(image))
@@ -880,6 +881,12 @@ def test_preview_shading(render):
     shaded = middle(render("depth_none", preview_shading_stage("none", depth=True), channel="Depth.Z"))
     preview = middle(render("depth_preview", preview_shading_stage("color", depth=True), channel="Depth.Z"))
     assert shaded > 0.0 and abs(preview - shaded) < 1e-3 * shaded, (preview, shaded)
+    # USD Nodes plan 37 › C8: the depth pass in metres, as Blender's Z (the app wrote stage units): the same numbers in
+    # a centimetre stage are a hundredth of the distance.
+    centimetres = preview_shading_stage("none", depth=True).replace("    metersPerUnit = 1\n",
+                                                                    "    metersPerUnit = 0.01\n", 1)
+    centi = middle(render("depth_centimetres", centimetres, channel="Depth.Z"))
+    assert abs(centi - 0.01 * shaded) < 1e-3 * shaded, (centi, shaded)
 
 
 def id_stage(aovs=()) -> str:
@@ -977,10 +984,96 @@ def test_id_aovs(render):
     prim = ids("ids_prim", "Prim ID.X")
     assert prim["left"] == prim["middle"] == prim["right"] >= 0 and prim["single"] >= 0, prim
     assert prim["single"] != prim["left"] and prim["background"] == -1, prim
+    # USD Nodes plan 37 › C3: geometry without a material (the default surface) has its ID too
+    unbound = id_stage(("primId", "instanceId")).replace("rel material:binding = </world/plain>", "", 1)
+    pixels = render("ids_unbound", unbound, size=size, samples=8, channel="Prim ID.X")
+    assert round(float(pixels[points["single"]])) >= 0, float(pixels[points["single"]])
 
     glow = render("ids_shader", id_stage(), size=size, samples=8)
     values = [float(glow[r, c].mean()) for r, c in (points["left"], points["middle"], points["right"])]
     assert values[0] < 0.01 and abs(values[1] - 1) < 0.02 and abs(values[2] - 2) < 0.04, values
+
+
+def test_primvars_named_as_passes_and_karma_ray_values(render):
+    """USD Nodes plan 37 › C7: a RenderVar of sourceType primvar named as a pass (`normal`) is the primvar, not the
+    pass; Karma's ray values (`ray:hitP`, `ray:hitN`) are the passes husk gives them, in cycles_usd_render too (they
+    were dropped)."""
+    stage = plane(PREVIEW % {"diffuse": "color3f inputs:diffuseColor = (0.5, 0.5, 0.5)", "color_space": ""})
+    points = "point3f[] points = [(-500"
+    assert points in stage
+    stage = stage.replace(points, "color3f primvars:normal = (0.25, 0.5, 0.75)\n        " + points, 1)
+    stage = stage.replace("    metersPerUnit = 1\n",
+                          '    metersPerUnit = 1\n    renderSettingsPrimPath = "/Render/settings"\n', 1)
+    variables = (("nrm", "normal", "primvar", "color3f"), ("P", "ray:hitP", "raw", "point3f"),
+                 ("N", "ray:hitN", "raw", "normal3f"))
+    stage += """
+def Scope "Render"
+{
+    def RenderSettings "settings"
+    {
+        rel camera = </world/cam>
+        rel products = </Render/product>
+    }
+    def RenderProduct "product"
+    {
+        rel orderedVars = [%s]
+%s    }
+}
+""" % (", ".join(f"</Render/product/{name}>" for name, *_rest in variables), "".join(f'''        def RenderVar "{name}"
+        {{
+            uniform token dataType = "{data}"
+            uniform string sourceName = "{source}"
+            uniform token sourceType = "{kind}"
+        }}
+''' for name, source, kind, data in variables))
+    primvar = [middle(render("pass_named_primvar", stage, channel=f"nrm.{c}")) for c in "RGB"]
+    assert max(abs(a - b) for a, b in zip(primvar, (0.25, 0.5, 0.75))) < 0.01, primvar
+    normal_z = middle(render("karma_hitN", stage, channel="Normal.Z"))
+    assert abs(abs(normal_z) - 1) < 0.01, normal_z
+    render("karma_hitP", stage, channel="Position.X")
+
+
+def test_render_vars_of_one_name(render):
+    """USD Nodes plan 37 › C9: two shader AOVs of one source get channels of their own (they had one name); two
+    RenderVars of one prim name in different scopes that render different things are an error, not the first one's
+    pixels twice."""
+    def stage(first: str, second: str, sources: tuple[str, str]) -> str:
+        base = id_stage().replace("    metersPerUnit = 1\n",
+                                  '    metersPerUnit = 1\n    renderSettingsPrimPath = "/Render/settings"\n', 1)
+        variables = "".join(f'''    def Scope "{scope}"
+    {{
+        def RenderVar "{name}"
+        {{
+            uniform token dataType = "color3f"
+            uniform string sourceName = "{source}"
+            uniform token sourceType = "raw"
+        }}
+    }}
+''' for scope, name, source in (("a", first, sources[0]), ("b", second, sources[1])))
+        return base + f'''
+def Scope "Render"
+{{
+    def RenderSettings "settings"
+    {{
+        rel camera = </world/cam>
+        rel products = </Render/product>
+    }}
+    def RenderProduct "product"
+    {{
+        rel orderedVars = [</Render/a/{first}>, </Render/b/{second}>]
+    }}
+{variables}}}
+'''
+
+    render("vars_one_source", stage("first", "second", ("mask", "mask")), size=(32, 32), samples=1,
+           channel="second.R")
+    usd = render.folder / "vars_one_name.usda"
+    usd.write_text(stage("glow", "glow", ("mask", "matte")))
+    result = subprocess.run([render.path, str(usd), str(render.folder / "vars_one_name.####.exr"), "--frames", "1",
+                             "--resolution", "32x32", "--samples", "1", "--camera", "/world/cam", "--device",
+                             render.device], capture_output=True, text=True, timeout=300, check=False)
+    assert result.returncode == 2 and "two RenderVars named glow" in result.stdout, \
+        (result.returncode, result.stdout[-800:])
 
 
 def nested_forest(arrays: bool, motion: bool, tint: bool = True, deform: bool = False, vector: bool = False,
@@ -1165,6 +1258,390 @@ def test_instance_arrays(render):
             continue
         assert difference.mean() < 1e-3 and (difference > 0.02).mean() < 0.005, \
             (name, difference.mean(), (difference > 0.02).mean())
+
+
+SHADER_AOVS = (("beauty", "color4f", "color", "raw"), ("mask_rgb", "color3f", "mask", "raw"),
+               ("matte", "float", "matte", "raw"), ("tint", "color3f", "tint", "primvar"),
+               ("wear", "float", "wear", "primvar"), ("diffuse_light", "color3f", "C<RD>L", "lpe"),
+               ("unsupported", "color3f", "C<RD><RD>L", "lpe"))
+"""(RenderVar, dataType, sourceName, sourceType) of ``test_shader_aovs``."""
+
+
+def test_shader_aovs(render):
+    """What materials and geometry give besides Cycles' passes, in the file: AOV Output nodes (a colour, a value, chained
+    in one material), primvars, and the standard light path expressions as the pass that holds the same light. An
+    expression Cycles has no pass for is told and leaves the others alone."""
+    variables = "".join(f'''    def RenderVar "{name}"
+    {{
+        uniform token dataType = "{data}"
+        uniform string sourceName = "{source}"
+        uniform token sourceType = "{kind}"
+    }}
+''' for name, data, source, kind in SHADER_AOVS)
+    targets = ", ".join(f"</Render/{name}>" for name, *_rest in SHADER_AOVS)
+    stage = (HEADER % 1).replace("    metersPerUnit = 1\n",
+                                 '    metersPerUnit = 1\n    renderSettingsPrimPath = "/Render/settings"\n', 1)
+    stage += f'''def Xform "world"
+{{
+    def Mesh "plane" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {{
+        point3f[] points = [(-5,-5,0),(5,-5,0),(5,5,0),(-5,5,0)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0,1,2,3]
+        color3f[] primvars:tint = [(0.2, 0.4, 0.6)] (interpolation = "constant")
+        float[] primvars:wear = [0.7] (interpolation = "constant")
+        rel material:binding = </world/mat>
+    }}
+    def Material "mat"
+    {{
+        token outputs:cycles:surface.connect = </world/mat/matte.outputs:out>
+        def Shader "bsdf"
+        {{
+            uniform token info:id = "cycles_diffuse_bsdf"
+            color3f inputs:color = (0.5, 0.5, 0.5)
+            token outputs:BSDF
+        }}
+        def Shader "mask"
+        {{
+            uniform token info:id = "cycles_aov_output"
+            string inputs:name = "mask"
+            color3f inputs:color = (1, 0.25, 0)
+            token inputs:shader.connect = </world/mat/bsdf.outputs:BSDF>
+            token outputs:out
+        }}
+        def Shader "matte"
+        {{
+            uniform token info:id = "cycles_aov_output"
+            string inputs:name = "matte"
+            float inputs:value = 0.3
+            token inputs:shader.connect = </world/mat/mask.outputs:out>
+            token outputs:out
+        }}
+    }}
+    def DomeLight "sky"
+    {{
+        float inputs:intensity = 1
+    }}
+    def Camera "cam"
+    {{
+        float focalLength = 50
+        float horizontalAperture = 36
+        float verticalAperture = 36
+        float2 clippingRange = (0.1, 100)
+        double3 xformOp:translate = (0, 0, 8)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }}
+}}
+def Scope "Render"
+{{
+{variables}    def RenderProduct "product"
+    {{
+        token productName = "shader_aovs_product.exr"
+        rel orderedVars = [{targets}]
+    }}
+    def RenderSettings "settings"
+    {{
+        rel camera = </world/cam>
+        rel products = </Render/product>
+    }}
+}}
+'''
+    values = {}
+    for channel in ("mask.R", "mask.G", "matte.X", "tint.R", "tint.B", "wear.X", "diffuse_light.R"):
+        values[channel] = middle(render("shader_aovs", stage, samples=16, channel=channel))
+        assert "no Cycles pass for AOV 'C<RD><RD>L'" in render.output, render.output[-500:]
+    expected = {"mask.R": 1.0, "mask.G": 0.25, "matte.X": 0.3, "tint.R": 0.2, "tint.B": 0.6, "wear.X": 0.7,
+                "diffuse_light.R": 0.5}  # a 0.5 albedo under a white dome: direct light, albedo included
+    wrong = {channel: values[channel] for channel, value in expected.items() if abs(values[channel] - value) > 0.02}
+    assert not wrong, wrong
+
+
+def test_instance_arrays_between_frames(render):
+    """What the devices keep of instance arrays between updates (acceleration structures per level, the kernel's tables,
+    bounds) is what a first render makes: frame 2 after frame 1 in one session is frame 2 alone — something moving beside
+    a still forest (all of it kept), and the forest's own levels moving."""
+    mover = """    def Cube "mover"
+    {
+        double size = 1
+        double3 xformOp:translate.timeSamples = { 1: (0, 0, 1), 2: (1.5, -1, 1) }
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+"""
+    sun = '    def DistantLight "sun"'
+    for name, motion in (("still", False), ("moving", True)):
+        stage = nested_forest(True, motion, True, False, False, False, False).replace(sun, mover + sun, 1)
+        both = render(f"frames_{name}_both", stage, size=(96, 96), samples=16, frames="1-2")
+        alone = render(f"frames_{name}_alone", stage, size=(96, 96), samples=16, frames="2")
+        first = render(f"frames_{name}_first", stage, size=(96, 96), samples=16)
+        difference = abs(both - alone).max(axis=2)
+        assert difference.mean() < 1e-3 and (difference > 0.02).mean() < 0.005,             (name, difference.mean(), (difference > 0.02).mean())
+        assert abs(both - first).mean() > 5e-3, (name, "nothing moved")
+
+
+def test_a_deforming_prototype_under_still_instancers_between_frames(render):
+    """USD Nodes plan 37 › D2: OptiX keeps a nested level whose array did not change, keyed by its child's handle,
+    which a refit of the prototype's BVH keeps: the fluttering leaf of frame 2 was traced inside frame 1's bounds
+    (clipped). Frame 2 after frame 1 is frame 2 alone."""
+    stage = nested_forest(True, False, True, True, False, False, False)
+    both = render("flutter_still_both", stage, size=(96, 96), samples=16, frames="1-2")
+    alone = render("flutter_still_alone", stage, size=(96, 96), samples=16, frames="2")
+    first = render("flutter_still_first", stage, size=(96, 96), samples=16)
+    difference = abs(both - alone).max(axis=2)
+    assert abs(both - first).mean() > 1e-3, "the leaves deform"
+    assert difference.mean() < 1e-3 and (difference > 0.02).mean() < 0.005, \
+        (difference.mean(), (difference > 0.02).mean())
+
+
+def test_instance_arrays_of_curves(render):
+    """USD Nodes plan 37 › D5: the kernel's features came from the scene's objects before the instance arrays placed
+    any: a point instancer of curves alone rendered without curves where the features pick the kernels (OptiX).
+    Nested and expanded render alike, curves seen (the sky's white behind dark curves)."""
+    def stage(arrays: bool) -> str:
+        return (HEADER % 1).replace("    metersPerUnit = 1\n", '    metersPerUnit = 1\n    renderSettingsPrimPath = '
+                                    '"/Render/settings"\n', 1) + f'''def Xform "world"
+{{
+    def DomeLight "sky"
+    {{
+    }}
+    def Camera "cam"
+    {{
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 36
+        double3 xformOp:translate = (0, 0, 12)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }}
+    def PointInstancer "scatter"
+    {{
+        rel prototypes = </world/scatter/protos/strand>
+        int[] protoIndices = [0, 0, 0]
+        point3f[] positions = [(0, -2, 0), (0, 0, 0), (0, 2, 0)]
+        def Scope "protos"
+        {{
+            def BasisCurves "strand"
+            {{
+                uniform token type = "linear"
+                int[] curveVertexCounts = [2]
+                point3f[] points = [(-3, 0, 0), (3, 0, 0)]
+                float[] widths = [0.4] (interpolation = "constant")
+                color3f[] primvars:displayColor = [(0, 0, 0)]
+            }}
+        }}
+    }}
+}}
+def Scope "Render"
+{{
+    def RenderSettings "settings"
+    {{
+        rel camera = </world/cam>
+        custom bool cycles:instance_arrays = {1 if arrays else 0}
+    }}
+}}
+'''
+    on = render("curve_arrays", stage(True), size=(64, 64), samples=4)
+    off = render("curve_objects", stage(False), size=(64, 64), samples=4)
+    assert off.mean() < 0.95 * float(off.max()), ("the curves are in the picture", off.mean())
+    assert abs(on.mean() - off.mean()) < 0.02 * off.mean(), (on.mean(), off.mean())
+
+
+def test_instance_arrays_with_shadow_linking(render):
+    """USD Nodes plan 37 › D1: a light with a shadow-link collection sends the path through Cycles' shadow-linking
+    kernels, which neither set nor kept the nested placement of the hit: acne and wrong subsurface on nested
+    instances. Here it excludes a far cube only, so nested and expanded placements render alike."""
+    lamp = '''    def SphereLight "lamp" (
+        prepend apiSchemas = ["CollectionAPI:shadowLink"]
+    )
+    {
+        float inputs:intensity = 300
+        float inputs:radius = 0.3
+        double3 xformOp:translate = (0, -2, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        uniform bool collection:shadowLink:includeRoot = 1
+        rel collection:shadowLink:excludes = </world/far>
+    }
+''' + box("far", 60, 60, 60, 1, 1, 1)
+    sun = '    def DistantLight "sun"'
+    for name, sss in (("plain", False), ("sss", True)):
+        on = render(f"shadow_link_arrays_{name}", nested_forest(True, False, False, False, False, sss, False)
+                    .replace(sun, lamp + sun, 1), size=(96, 96), samples=16)
+        off = render(f"shadow_link_objects_{name}", nested_forest(False, False, False, False, False, sss, False)
+                     .replace(sun, lamp + sun, 1), size=(96, 96), samples=16)
+        difference = abs(on - off).max(axis=2)
+        assert abs(on.mean() - off.mean()) < 0.02 * off.mean() and difference.mean() < 0.02, \
+            (name, on.mean(), off.mean(), difference.mean())
+
+
+def test_nested_placements_turned_emissive_between_frames(render):
+    """USD Nodes plan 37 › A3: the leaves' material turns emissive on frame 2. Their emitters (one per placement) are
+    placed by the object manager, which a shader edit did not start: the light tree wrote them before its array (heap
+    corruption) and the kernel looked them up at offset -1. Frame 2 after frame 1 in one session is frame 2 alone."""
+    plain = 'color3f inputs:diffuseColor = (0.1, 0.9, 0.2)'
+    glow = plain + '\n            color3f inputs:emissiveColor.timeSamples = { 1: (0, 0, 0), 2: (0.5, 2, 0.5) }'
+    stage = nested_forest(True, False, False, False, False, False, False)
+    assert plain in stage
+    stage = stage.replace(plain, glow, 1)
+    both = render("glow_on_both", stage, size=(96, 96), samples=16, frames="1-2")
+    alone = render("glow_on_alone", stage, size=(96, 96), samples=16, frames="2")
+    first = render("glow_on_first", stage, size=(96, 96), samples=16)
+    assert both.mean() > 1.2 * first.mean(), ("the leaves glow on frame 2", both.mean(), first.mean())
+    assert abs(both.mean() - alone.mean()) < 0.02 * alone.mean(), (both.mean(), alone.mean())
+
+
+def test_many_prototypes_of_a_moving_instancer_between_frames(render):
+    """USD Nodes plan 37 › C1: an instancer of many prototypes moves every frame. Its prototypes sync in parallel; the
+    instancer's samples were cleared by a second sync of the instancer while another prototype read them under the
+    scene lock (freed arrays; the AddressSanitizer build finds it). Frame 3 after frames 1-2 is frame 3 alone."""
+    count = 12
+    protos = "\n".join(f'''            def Cube "p{i}"
+            {{
+                double size = 0.6
+                color3f[] primvars:displayColor = [({(i % 3) / 2}, {(i % 4) / 3}, 0.5)]
+            }}''' for i in range(count))
+    targets = ", ".join(f"</world/scatter/protos/p{i}>" for i in range(count))
+    points = [(x - 3.5, y - 3.5, 0) for x in range(8) for y in range(8)]
+    still = "[" + ", ".join(f"({x}, {y}, {z})" for x, y, z in points) + "]"
+    stage = (HEADER % 1).replace("    metersPerUnit = 1\n", "    metersPerUnit = 1\n    startTimeCode = 1\n"
+                                 "    endTimeCode = 3\n", 1) + f'''def Xform "world"
+{{
+    def PointInstancer "scatter"
+    {{
+        rel prototypes = [{targets}]
+        int[] protoIndices = [{", ".join(str(i % count) for i in range(len(points)))}]
+        point3f[] positions = {still}
+        double3 xformOp:translate.timeSamples = {{ 1: (0, 0, 0), 2: (0.5, 0, 0), 3: (1, 0.5, 0) }}
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Scope "protos"
+        {{
+{protos}
+        }}
+    }}
+    def DistantLight "sun"
+    {{
+        float inputs:intensity = 3
+        bool inputs:normalize = 1
+    }}
+    def Camera "cam"
+    {{
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 36
+        double3 xformOp:translate = (0, 0, 14)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }}
+}}
+'''
+    every = render("prototypes_every", stage, size=(64, 64), samples=4, frames="1-3")
+    alone = render("prototypes_alone", stage, size=(64, 64), samples=4, frames="3")
+    difference = abs(every - alone).max(axis=2)
+    assert every.mean() > 0.01 and difference.mean() < 1e-3 and (difference > 0.02).mean() < 0.005, \
+        (every.mean(), difference.mean(), (difference > 0.02).mean())
+def test_nesting_follows_a_shader_turned_emissive_without_the_light_tree(render):
+    """USD Nodes plan 37 › D4: without the light tree emission cannot be nested (every triangle is listed), so leaves
+    that turn emissive on frame 2 are expanded then; the decision was not made again for unchanged arrays (stale
+    nesting: no light from them). Frame 2 after frame 1 is frame 2 alone."""
+    plain = 'color3f inputs:diffuseColor = (0.1, 0.9, 0.2)'
+    glow = plain + '\n            color3f inputs:emissiveColor.timeSamples = { 1: (0, 0, 0), 2: (0.5, 2, 0.5) }'
+    arrays = "custom bool cycles:instance_arrays = 1"
+    stage = nested_forest(True, False, False, False, False, False, False)
+    assert plain in stage and arrays in stage
+    stage = stage.replace(plain, glow, 1).replace(
+        arrays, arrays + "\n        custom bool cycles:integrator:use_light_tree = 0", 1)
+    both = render("no_tree_glow_both", stage, size=(96, 96), samples=16, frames="1-2")
+    alone = render("no_tree_glow_alone", stage, size=(96, 96), samples=16, frames="2")
+    assert abs(both.mean() - alone.mean()) < 0.02 * alone.mean(), (both.mean(), alone.mean())
+    # the glowing leaves expanded (6 objects), the trunks still one nested chain of 2
+    assert "placed 7 nested 1 (2 instances)" in render.output, render.output[-500:]
+
+
+def test_more_placements_than_cycles_can_index_fail(render):
+    """USD Nodes plan 37 › D3: the flattened placement index is an int: 50 000 × 50 000 = 2.5 billion placements
+    read as "not nested" or shaded another placement. Now the render fails with a reason."""
+    count = 50000
+    points = "[" + ", ".join(f"({i % 250}, {i // 250}, 0)" for i in range(count)) + "]"
+    indices = "[" + ", ".join("0" for _ in range(count)) + "]"
+    stage = (HEADER % 1) + f'''def Xform "world"
+{{
+    def PointInstancer "outer"
+    {{
+        rel prototypes = </world/outer/protos/inner>
+        int[] protoIndices = {indices}
+        point3f[] positions = {points}
+        def Scope "protos"
+        {{
+            def PointInstancer "inner"
+            {{
+                rel prototypes = </world/outer/protos/inner/protos/leaf>
+                int[] protoIndices = {indices}
+                point3f[] positions = {points}
+                def Scope "protos"
+                {{
+                    def Cube "leaf"
+                    {{
+                        double size = 0.1
+                    }}
+                }}
+            }}
+        }}
+    }}
+''' + camera(35, (0, -50, 0), (0, 0, 0)) + "}\n"
+    usd = render.folder / "too_many.usda"
+    usd.write_text(stage)
+    result = subprocess.run([render.path, str(usd), str(render.folder / "too_many.####.exr"), "--frames", "1",
+                             "--resolution", "16x16", "--samples", "1", "--camera", "/world/cam", "--device",
+                             render.device], capture_output=True, text=True, timeout=600, check=False)
+    assert result.returncode != 0 and "more than Cycles can index" in result.stdout + result.stderr, \
+        (result.returncode, result.stdout[-800:])
+
+
+def test_scattered_instanceable_assets_nest(render):
+    """A point instancer's instanceable prototype: its meshes are placed by native instancers, whose list of light link
+    categories is there without any link. They are nested, not an object per placement."""
+    stage = (HEADER % 1) + """class Xform "asset"
+{
+    def Mesh "tile"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.8, -0.8, 0), (0.8, -0.8, 0), (0.8, 0.8, 0), (-0.8, 0.8, 0)]
+    }
+}
+def Xform "world"
+{
+    def PointInstancer "scatter"
+    {
+        rel prototypes = [</world/scatter/protos/tree>]
+        int[] protoIndices = [0, 0, 0]
+        point3f[] positions = [(-3, 0, 0), (0, 0, 0), (3, 0, 0)]
+        def Scope "protos"
+        {
+            def Xform "tree"
+            {
+                def Xform "asset" (
+                    instanceable = true
+                    references = </asset>
+                )
+                {
+                }
+            }
+        }
+    }
+    def DomeLight "sky"
+    {
+        float inputs:intensity = 1
+    }
+    def Camera "cam"
+    {
+        float focalLength = 25
+        float horizontalAperture = 36
+        float verticalAperture = 36
+        double3 xformOp:translate = (0, 0, 10)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+"""
+    image = render("scattered_assets", stage, size=(48, 48), samples=4)
+    assert "CYCLES_USD_RENDER_INSTANCES placed 1 nested 1 (3 instances)" in render.output, render.output[-500:]
+    assert image.mean() > 0.01
 
 
 def random_forest(arrays: bool, leaf_random: float) -> str:
@@ -1450,13 +1927,173 @@ def test_nested_volumes(render):
         assert abs(on.mean() - off.mean()) < 0.005 * off.mean() and blocks.max() < 0.01, \
             (name, on.mean(), off.mean(), blocks.max())
 
-TESTS = [test_dome_radiance, test_texture_colour_spaces, test_materialx, test_materialx_shader_named_as_material, test_materialx_bump, test_materialx_values, test_materialx_matrices, test_materialx_edfs_and_artistic_ior,
+def test_render_products(render):
+    """--products (USD Nodes plan 33 › H2): one render, every RenderProduct of the stage's settings written to its own
+    productName (husk's frame tokens) with its own RenderVars — the beauty alone as plain RGBA, the IDs as a
+    multilayer EXR; --skip-existing skips a frame only when every product exists."""
+    import numpy as np
+    import OpenImageIO as oiio
+
+    folder = render.folder.as_posix()
+    stage = id_stage().replace("    metersPerUnit = 1\n",
+                               '    metersPerUnit = 1\n    renderSettingsPrimPath = "/Render/settings"\n', 1)
+    stage += f"""
+def Scope "Render"
+{{
+    def RenderSettings "settings"
+    {{
+        rel camera = </world/cam>
+        rel products = [</Render/beauty>, </Render/ids>]
+    }}
+    def RenderProduct "beauty"
+    {{
+        token productName = "{folder}/products_beauty.$F4.exr"
+        rel orderedVars = </Render/beauty/color>
+        def RenderVar "color"
+        {{
+            uniform string sourceName = "color"
+        }}
+    }}
+    def RenderProduct "ids"
+    {{
+        token productName = "{folder}/products_ids.<F3>.exr"
+        rel orderedVars = [</Render/ids/primId>, </Render/ids/instanceId>]
+        def RenderVar "primId"
+        {{
+            uniform token dataType = "int"
+            uniform string sourceName = "primId"
+        }}
+        def RenderVar "instanceId"
+        {{
+            uniform token dataType = "int"
+            uniform string sourceName = "instanceId"
+        }}
+    }}
+}}
+"""
+    usd = render.folder / "products.usda"
+    usd.write_text(stage)
+    command = [render.path, str(usd), "--products", "--frames", "7", "--resolution", "96x54", "--samples", "4",
+               "--camera", "/world/cam", "--device", render.device]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=600, check=False)
+    beauty, ids = render.folder / "products_beauty.0007.exr", render.folder / "products_ids.007.exr"
+    assert beauty.is_file() and ids.is_file(), f"{result.stdout[-2000:]}\n{result.stderr[-2000:]}"
+    assert list(oiio.ImageBuf(str(beauty)).spec().channelnames) == ["R", "G", "B", "A"]
+    buffer = oiio.ImageBuf(str(ids))
+    names = list(buffer.spec().channelnames)
+    assert sorted(names) == ["ViewLayer.Instance ID.X", "ViewLayer.Prim ID.X"], names  # EXR sorts its channels
+    instance = np.asarray(buffer.get_pixels(oiio.FLOAT))[..., names.index("ViewLayer.Instance ID.X")]
+    assert round(float(instance[27, 73])) == 2 and round(float(instance[5, 50])) == -1, "the IDs, from this render"
+
+    again = subprocess.run(command + ["--skip-existing"], capture_output=True, text=True, timeout=600, check=False)
+    assert "CYCLES_USD_RENDER_SKIP frame 7" in again.stdout, again.stdout[-1000:]
+    ids.unlink()
+    third = subprocess.run(command + ["--skip-existing"], capture_output=True, text=True, timeout=600, check=False)
+    assert "CYCLES_USD_RENDER_SKIP" not in third.stdout and ids.is_file(), "a missing product renders the frame"
+
+
+def products_stage(folder: str, products: dict[str, list[str]]) -> str:
+    """``id_stage`` with a RenderProduct per (productName, its RenderVars' source names)."""
+    stage = id_stage().replace("    metersPerUnit = 1\n",
+                               '    metersPerUnit = 1\n    renderSettingsPrimPath = "/Render/settings"\n', 1)
+    prims, targets = "", []
+    for index, (name, sources) in enumerate(products.items()):
+        targets.append(f"</Render/p{index}>")
+        variables = "".join(f'''        def RenderVar "{source}"
+        {{
+            uniform string sourceName = "{source}"
+        }}
+''' for source in sources)
+        ordered = ", ".join(f"</Render/p{index}/{source}>" for source in sources)
+        prims += f'''    def RenderProduct "p{index}"
+    {{
+        token productName = "{folder}/{name}"
+        rel orderedVars = [{ordered}]
+{variables}    }}
+'''
+    return stage + f'''
+def Scope "Render"
+{{
+    def RenderSettings "settings"
+    {{
+        rel camera = </world/cam>
+        rel products = [{", ".join(targets)}]
+    }}
+{prims}}}
+'''
+
+
+def test_cycles_usd_render_for_a_farm(render):
+    """What a farm manager relies on (USD Nodes plan 37 › A4, C4, C5, C12; plan 38 › C): a frame above 2048² is
+    written (tiling lost it); products keep their passes beside a PNG image; a product that can have nothing fails
+    instead of exiting 0 over no file; husk's and Houdini's frame tokens, sub-frames in files of their own; fixed exit
+    codes (2 usage, 3 an unreadable stage); ALF_PROGRESS lines; SIGTERM ends with 130 and no image."""
+    import OpenImageIO as oiio
+
+    folder = render.folder.as_posix()
+
+    def run(stage: str, *extra, name="farm", frames="2", resolution="48x32", samples="2"):
+        usd = render.folder / f"{name}.usda"
+        usd.write_text(stage)
+        command = [render.path, str(usd), *extra, "--frames", frames, "--resolution", resolution, "--samples",
+                   samples, "--camera", "/world/cam", "--device", render.device]
+        return subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
+
+    big = run(id_stage(), str(render.folder / "farm_4k.####.exr"), resolution="4096x1040", samples="1")
+    assert big.returncode == 0 and (render.folder / "farm_4k.0002.exr").is_file(), big.stdout[-1500:]
+    assert "ALF_PROGRESS 100%" in big.stdout, big.stdout[-1500:]
+
+    tokens = {"tok_a.${F4}.exr": ["color", "primId"], "tok_b.%d.exr": ["color"], "tok_c.$FF.exr": ["color"],
+              "tok_d.$F99999999999999999999.exr": ["color"]}
+    result = run(products_stage(folder, tokens), str(render.folder / "farm_beauty.####.png"), "--products",
+                 name="tokens", frames="2,2.5")
+    written = sorted(p.name for p in render.folder.iterdir() if p.name.startswith("tok_"))
+    assert result.returncode == 0, result.stdout[-1500:]
+    assert written == ["tok_a.0002.5.exr", "tok_a.0002.exr", "tok_b.2.5.exr", "tok_b.2.exr", "tok_c.2.5.exr",
+                       "tok_c.2.exr", f"tok_d.{2:016d}.5.exr", f"tok_d.{2:016d}.exr"], written
+    names = list(oiio.ImageBuf(str(render.folder / "tok_a.0002.exr")).spec().channelnames)
+    assert any("Prim ID" in n for n in names), ("the product keeps its pass beside a PNG image", names)
+    assert (render.folder / "farm_beauty.0002.png").is_file()
+
+    empty = run(products_stage(folder, {"none.$F4.exr": ["alpha"]}), "--products", name="empty")
+    assert empty.returncode == 2 and "has no pass" in empty.stdout, (empty.returncode, empty.stdout[-800:])
+    assert not (render.folder / "none.0002.exr").exists()
+    missing = subprocess.run([render.path, str(render.folder / "no_such.usda"), str(render.folder / "x.exr")],
+                             capture_output=True, text=True, timeout=120, check=False)
+    assert missing.returncode == 3, (missing.returncode, missing.stdout[-500:])
+    assert subprocess.run([render.path], capture_output=True, text=True, timeout=120).returncode == 2
+
+    if sys.platform != "win32":  # Windows has no SIGTERM to send (terminate() kills)
+        usd = render.folder / "interrupt.usda"
+        usd.write_text(id_stage())
+        image = render.folder / "interrupt.0001.exr"
+        process = subprocess.Popen([render.path, str(usd), str(render.folder / "interrupt.####.exr"), "--frames", "1",
+                                    "--resolution", "512x512", "--samples", "100000", "--camera", "/world/cam",
+                                    "--device", render.device], stdout=subprocess.PIPE, text=True)
+        for line in process.stdout:
+            if line.startswith("ALF_PROGRESS"):
+                break
+        process.send_signal(signal.SIGTERM)
+        out, _ = process.communicate(timeout=120)
+        assert process.returncode == 130 and "interrupted" in out, (process.returncode, out[-800:])
+        assert not image.exists() and not list(render.folder.glob(".interrupt*partial*"))
+
+
+TESTS = [test_dome_radiance, test_texture_colour_spaces, test_materialx, test_materialx_shader_named_as_material,
+         test_materialx_bump, test_materialx_values, test_materialx_matrices, test_materialx_edfs_and_artistic_ior,
          test_materialx_layering_conserves_energy, test_materialx_sheen_is_conty_kulla,
          test_materialx_surface_over_interior, test_materialx_noise_is_materialx_noise,
-         test_materialx_anisotropy_follows_uv, test_osl_shading_system, test_shader_registry, test_light_and_shadow_links,
-         test_implicit_cube_and_stage_units, test_catmull_rom_curve, test_preview_shading,
-         test_id_aovs, test_instance_arrays, test_nested_volumes, test_instance_random_ids,
-         test_embedded_stage_renders_as_the_delegate]
+         test_materialx_anisotropy_follows_uv, test_osl_shading_system, test_shader_registry,
+         test_light_and_shadow_links, test_implicit_cube_and_stage_units, test_catmull_rom_curve,
+         test_preview_shading, test_id_aovs, test_primvars_named_as_passes_and_karma_ray_values,
+         test_render_vars_of_one_name, test_instance_arrays, test_instance_arrays_between_frames,
+         test_scattered_instanceable_assets_nest, test_shader_aovs, test_nested_volumes, test_instance_random_ids,
+         test_embedded_stage_renders_as_the_delegate, test_render_products, test_cycles_usd_render_for_a_farm,
+         test_nested_placements_turned_emissive_between_frames,
+         test_many_prototypes_of_a_moving_instancer_between_frames,
+         test_nesting_follows_a_shader_turned_emissive_without_the_light_tree,
+         test_more_placements_than_cycles_can_index_fail, test_instance_arrays_with_shadow_linking,
+         test_instance_arrays_of_curves, test_a_deforming_prototype_under_still_instancers_between_frames]
 
 
 def main() -> int:

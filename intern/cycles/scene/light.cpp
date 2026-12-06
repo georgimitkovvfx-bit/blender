@@ -846,8 +846,13 @@ static void light_tree_leaf_emitters_copy_and_flatten(LightTreeFlatten &flatten,
       kemitter.object_id = OBJECT_NONE;
       kemitter.instance = emitter.instance;
       if (emitter.instance >= 0) {
+        /* Placed before the flatten (InstanceExpansion::device_update_emitters): never written before the
+         * array. */
         const Object *object = flatten.scene->objects[emitter.object_id];
-        flatten.instance_light_array[object->instance_light_offset + emitter.instance] = emitter_index;
+        assert(object->instance_light_offset >= 0);
+        if (object->instance_light_offset >= 0) {
+          flatten.instance_light_array[object->instance_light_offset + emitter.instance] = emitter_index;
+        }
       }
       else {
         flatten.light_array[emitter.object_id] = emitter_index;
@@ -1095,6 +1100,8 @@ void LightManager::device_update_tree(Device * /*unused*/,
   /* Lights not in the tree have no entry: keep their lookups deterministic. */
   std::fill_n(flatten.light_array, scene->objects.size(), 0u);
   flatten.triangle_array = dscene->triangle_to_tree.alloc(light_tree.num_triangles);
+  /* A shader edit that turned a nested object's emission on updated no object: its emitters are placed here. */
+  InstanceExpansion::device_update_emitters(dscene, scene);
   size_t num_instance_lights = 0;
   for (const Object *object : scene->objects) {
     if (object->instance_light_offset >= 0) {
