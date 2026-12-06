@@ -36,6 +36,20 @@ def make_stage(instanced):
     return stage
 
 
+def make_purposes_stage():
+    """A render cube and a proxy cube in one place: what is picked says which purpose the engine shows."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/world")
+    UsdLux.DomeLight.Define(stage, "/world/dome")
+    for purpose in ("render", "proxy"):
+        cube = UsdGeom.Cube.Define(stage, f"/world/{purpose}")
+        cube.CreateSizeAttr(1.0)
+        cube.CreatePurposeAttr(purpose)
+    return stage
+
+
 def usd_matrix(matrix):
     """A Blender matrix (column vectors) as the 16 numbers of USD's (row vectors)."""
     return [matrix[column][row] for row in range(4) for column in range(4)]
@@ -66,6 +80,11 @@ class PickTestEngine(bpy.types.HydraRenderEngine):
         camera = depsgraph.scene.camera.evaluated_get(depsgraph)
         view = usd_matrix(camera.matrix_world.inverted())
         projection = usd_matrix(camera.calc_matrix_camera(depsgraph, x=SIZE, y=SIZE))
+        for k, purpose in enumerate(case.get("tag_sequence", ())):
+            # one engine, its tags changed again and again (only the first change was taken, 2026-12-06)
+            _bpy_hydra.engine_set_render_tags(self.engine_ptr, ["geometry", purpose])
+            found = _bpy_hydra.engine_pick(self.engine_ptr, view, projection, SIZE // 2, SIZE // 2, SIZE, SIZE)
+            type(self).picks[f"{k} {purpose}"] = found
         for name, (x, y) in (("centre", (SIZE // 2, SIZE // 2)), ("corner", (1, 1))):
             type(self).picks[name] = _bpy_hydra.engine_pick(self.engine_ptr, view, projection, x, y, SIZE, SIZE)
 
@@ -111,6 +130,13 @@ def main():
     translate = UsdGeom.Xformable(plain.GetPrimAtPath("/world/mover")).GetOrderedXformOps()[0]
     found = picks(id=plain_id, edit=lambda: translate.Set(Gf.Vec3d(100, 0, 0)))
     check("a prim moved away since the render is not picked", found["centre"], None)
+
+    purposes = make_purposes_stage()
+    sequence = ("render", "proxy", "render", "proxy")
+    found = picks(id=cache.Insert(purposes).ToLongInt(), tag_sequence=sequence)
+    for k, purpose in enumerate(sequence):
+        check(f"render tags changed {k + 1} times: the {purpose} cube", found[f"{k} {purpose}"],
+              ("test", f"/world/{purpose}", -1))
 
     if failed:
         sys.exit(1)

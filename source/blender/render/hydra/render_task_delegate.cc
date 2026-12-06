@@ -89,8 +89,11 @@ void RenderTaskDelegate::set_render_tags(pxr::TfTokenVector const &tags)
     return;
   }
   render_tags_ = tags;
+  /* USDNODES: the task anew. Published again in place with the new tags, the render task took the first change of a
+   * viewport's Representation and kept drawing those purposes after every later one (seen in our Blender,
+   * 2026-12-06); removed and published, the render index makes a new render task, which reads its tags. */
+  task_scene_index_->RemovePrims({task_id_});
   publish_task();
-  task_scene_index_->DirtyPrims({{task_id_, pxr::HdLegacyTaskSchema::GetRenderTagsLocator()}});
 }
 
 void RenderTaskDelegate::dirty_task_params()
