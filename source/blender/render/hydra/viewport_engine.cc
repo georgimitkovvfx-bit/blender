@@ -9,6 +9,8 @@
 #include <pxr/imaging/glf/drawTarget.h>
 #include <pxr/usd/usdGeom/camera.h>
 
+#include <algorithm>
+
 #include "DNA_camera_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
@@ -22,6 +24,7 @@
 #include "BKE_camera.h"
 #include "BKE_context.hh"
 
+#include "GPU_context.hh"
 #include "GPU_matrix.hh"
 #include "GPU_shader.hh"
 #include "GPU_texture.hh"
@@ -273,6 +276,15 @@ gpu::Texture *DrawTexture::texture() const
   return texture_;
 }
 
+bool ViewportEngine::holds_new_stages() const
+{
+  /* USDNODES: Storm on Vulkan renders nothing ever, not even its clear, when its first frame
+   * already holds meshes with GeomSubsets (USD 26.08; USD Nodes plan 37 > H13). After one frame
+   * without them it draws them: until then a new stage waits outside the render index. */
+  return !rendered_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+         render_delegate_name_ == "HdStormRendererPlugin";
+}
+
 void ViewportEngine::render()
 {
   /* USDNODES: a viewport whose update failed (an error in the engine's Python view_update) was never synced: nothing
@@ -314,6 +326,19 @@ void ViewportEngine::render()
   render_task_delegate_->bind();
 
   auto t = tasks();
+  if (!rendered_) {
+    /* USDNODES: Storm on Vulkan's first frame without the stages (#holds_new_stages), then with
+     * them in the same draw. */
+    rendered_ = true;
+    if (std::any_of(stages_.begin(), stages_.end(), [](const auto &item) {
+          return !item.second->inserted();
+        }))
+    {
+      engine_->Execute(render_index_.get(), &t);
+      stages_insert_held();
+      t = tasks();
+    }
+  }
   engine_->Execute(render_index_.get(), &t);
 
   render_task_delegate_->unbind();

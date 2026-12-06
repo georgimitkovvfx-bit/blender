@@ -71,7 +71,6 @@ class Engine {
    * prims. */
   pxr::HdxSelectionTrackerSharedPtr selection_tracker_;
   pxr::SdfPath selection_task_id_;
-  std::set<std::string> stages_with_selection_;
   std::unique_ptr<pxr::HdEngine> engine_;
 
   /* USDNODES: stages kept by an add-on, by its key (plan 29 › A). Declared after the render index:
@@ -172,6 +171,13 @@ class Engine {
 
  protected:
   void stages_apply_pending_updates();
+  /* USDNODES: a stage set while this is true stays out of the render index until
+   * #stages_insert_held (plan 37 > H13). */
+  virtual bool holds_new_stages() const
+  {
+    return false;
+  }
+  void stages_insert_held();
   virtual const Object *camera_object() const = 0;
 
   float renderer_percent_done();

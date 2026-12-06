@@ -140,11 +140,13 @@ void PickTaskDelegate::set_render_tags(const pxr::TfTokenVector &render_tags)
           .SetRenderTags(
               pxr::HdRetainedTypedSampledDataSource<pxr::TfTokenVector>::New(render_tags))
           .Build();
+  /* USDNODES: the task anew, as the render task (#RenderTaskDelegate::set_render_tags): published again in place,
+   * only its first change of tags was taken. */
+  task_scene_index_->RemovePrims({task_id_});
   task_scene_index_->AddPrims({{task_id_,
                                 pxr::HdPrimTypeTokens->task,
                                 pxr::HdRetainedContainerDataSource::New(
                                     pxr::HdLegacyTaskSchema::GetSchemaToken(), task_ds)}});
-  task_scene_index_->DirtyPrims({{task_id_, pxr::HdLegacyTaskSchema::GetRenderTagsLocator()}});
 }
 
 bool PickTaskDelegate::pick(pxr::HdEngine *engine,

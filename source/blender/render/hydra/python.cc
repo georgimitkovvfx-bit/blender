@@ -847,7 +847,8 @@ PyObject *BPyInit_hydra()
                            "render_job_effects",
                            "render_job_output",
                            "viewport_aovs",
-                           "render_job_persistent"}) {
+                           "render_job_persistent",
+                           "stage_first_frame"}) {
     PyObject *item = PyUnicode_FromString(name);
     PySet_Add(features, item);
     Py_DECREF(item);
