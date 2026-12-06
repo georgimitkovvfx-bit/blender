@@ -35,25 +35,15 @@ class StageScene {
   pxr::HdSceneIndexBaseRefPtr final_scene_index_;
   bool draw_modes_;
   bool time_is_set_ = false;
-  bool inserted_ = false;
 
  public:
   /** The stage's prims appear in the render index below `prefix`. Without `draw_modes` USD's model
-   * draw modes are ignored: prims drawn as boxes for one renderer are full geometry here. Without
-   * `insert` they appear only at #insert. */
+   * draw modes are ignored: prims drawn as boxes for one renderer are full geometry here. */
   StageScene(pxr::HdRenderIndex *render_index,
              const pxr::UsdStageRefPtr &stage,
              const pxr::SdfPath &prefix,
-             bool draw_modes,
-             bool insert = true);
+             bool draw_modes);
   ~StageScene();
-
-  /** The stage's prims into the render index (once). */
-  void insert();
-  bool inserted() const
-  {
-    return inserted_;
-  }
 
   const pxr::UsdStageRefPtr &stage() const
   {

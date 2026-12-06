@@ -242,7 +242,7 @@ bool Engine::stage_set(const std::string &key,
     it = stages_
              .emplace(key,
                       std::make_unique<StageScene>(
-                          render_index_.get(), stage, prefix, draw_modes, !holds_new_stages()))
+                          render_index_.get(), stage, prefix, draw_modes))
              .first;
   }
   if (root_matrix) {
@@ -259,13 +259,6 @@ bool Engine::stage_set(const std::string &key,
     usd_scene_delegate_.reset();
   }
   return true;
-}
-
-void Engine::stages_insert_held()
-{
-  for (auto &item : stages_) {
-    item.second->insert();
-  }
 }
 
 void Engine::stage_remove(const std::string &key)
