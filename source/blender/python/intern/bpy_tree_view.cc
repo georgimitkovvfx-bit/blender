@@ -39,6 +39,8 @@
  * the dragged view's name and the row's id, invoked where it was dropped (the event's mouse is the
  * drop's). Asked once per operator; the drop box stays when the operator goes and works again when
  * it is registered again (Blender looks operators up by name).
+ * `_bpy_tree_view.node_editor_drop(operator)`: the same for a row dropped in a node editor (the
+ * operator finds the node under the drop itself).
  * A row's label names it among its siblings (as a prim's name does): Blender matches the rows of
  * one draw with those of the last by it.
  */
@@ -581,23 +583,40 @@ void viewport_drop_copy(bContext * /*C*/, wmDrag *drag, wmDropBox *drop)
   }
 }
 
+/* A drop box running operator `idname` for rows dropped in the main region of an editor, once. */
+void add_row_drop(const char *map_name, const int space_type, const char *idname)
+{
+  static Set<std::string> added;
+  if (added.add(std::string(map_name) + "\n" + idname)) {
+    ListBaseT<wmDropBox> *dropboxes = WM_dropboxmap_find(map_name, space_type, RGN_TYPE_WINDOW);
+    WM_dropbox_add(dropboxes, idname, viewport_drop_poll, viewport_drop_copy, nullptr, nullptr);
+  }
+}
+
 PyObject *viewport_drop_func(PyObject * /*self*/, PyObject *args)
 {
   const char *idname = nullptr;
   if (!PyArg_ParseTuple(args, "s:viewport_drop", &idname)) {
     return nullptr;
   }
-  static Set<std::string> added;
-  if (added.add(idname)) {
-    ListBaseT<wmDropBox> *dropboxes = WM_dropboxmap_find("View3D", SPACE_VIEW3D, RGN_TYPE_WINDOW);
-    WM_dropbox_add(dropboxes, idname, viewport_drop_poll, viewport_drop_copy, nullptr, nullptr);
+  add_row_drop("View3D", SPACE_VIEW3D, idname);
+  Py_RETURN_NONE;
+}
+
+PyObject *node_editor_drop_func(PyObject * /*self*/, PyObject *args)
+{
+  const char *idname = nullptr;
+  if (!PyArg_ParseTuple(args, "s:node_editor_drop", &idname)) {
+    return nullptr;
   }
+  add_row_drop("Node Editor", SPACE_NODE, idname);
   Py_RETURN_NONE;
 }
 
 PyMethodDef methods[] = {
     {"template", reinterpret_cast<PyCFunction>(template_func), METH_VARARGS | METH_KEYWORDS, ""},
     {"viewport_drop", viewport_drop_func, METH_VARARGS, ""},
+    {"node_editor_drop", node_editor_drop_func, METH_VARARGS, ""},
     {nullptr, nullptr, 0, nullptr},
 };
 
