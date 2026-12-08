@@ -34,14 +34,22 @@
  *   `reorder = True`. A drag carries the row's id as a string (`WM_DRAG_PYTHON_VIEW_ITEM`) marked with the
  *   view's name, so other strings and other views' rows are not taken. `_bpy_tree_view.drag_drop`
  *   says this Blender has it.
+ * `_bpy_tree_view.viewport_drop(operator)`: a row dragged into a 3D viewport and dropped there runs
+ * the operator (an add-on's, by its `bl_idname`) with its string properties `view` and `row` set to
+ * the dragged view's name and the row's id, invoked where it was dropped (the event's mouse is the
+ * drop's). Asked once per operator; the drop box stays when the operator goes and works again when
+ * it is registered again (Blender looks operators up by name).
  * A row's label names it among its siblings (as a prim's name does): Blender matches the rows of
  * one draw with those of the last by it.
  */
 
 #include <Python.h>
 
+#include <cstring>
 #include <memory>
 #include <string>
+
+#include "BLI_set.hh"
 
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
@@ -548,8 +556,48 @@ PyObject *template_func(PyObject * /*self*/, PyObject *args, PyObject *kwds)
   Py_RETURN_NONE;
 }
 
+bool viewport_drop_poll(bContext * /*C*/, wmDrag *drag, const wmEvent * /*event*/)
+{
+  if (drag->type != WM_DRAG_PYTHON_VIEW_ITEM) {
+    return false;
+  }
+  const std::string &payload = *static_cast<const std::string *>(drag->poin);
+  return payload.compare(0, strlen(DRAG_MARK), DRAG_MARK) == 0;
+}
+
+void viewport_drop_copy(bContext * /*C*/, wmDrag *drag, wmDropBox *drop)
+{
+  const std::string &payload = *static_cast<const std::string *>(drag->poin);
+  const std::string rest = payload.substr(strlen(DRAG_MARK));
+  const size_t line = rest.find('\n');
+  if (line == std::string::npos) {
+    return;
+  }
+  if (RNA_struct_find_property(drop->ptr, "view")) {
+    RNA_string_set(drop->ptr, "view", rest.substr(0, line).c_str());
+  }
+  if (RNA_struct_find_property(drop->ptr, "row")) {
+    RNA_string_set(drop->ptr, "row", rest.substr(line + 1).c_str());
+  }
+}
+
+PyObject *viewport_drop_func(PyObject * /*self*/, PyObject *args)
+{
+  const char *idname = nullptr;
+  if (!PyArg_ParseTuple(args, "s:viewport_drop", &idname)) {
+    return nullptr;
+  }
+  static Set<std::string> added;
+  if (added.add(idname)) {
+    ListBaseT<wmDropBox> *dropboxes = WM_dropboxmap_find("View3D", SPACE_VIEW3D, RGN_TYPE_WINDOW);
+    WM_dropbox_add(dropboxes, idname, viewport_drop_poll, viewport_drop_copy, nullptr, nullptr);
+  }
+  Py_RETURN_NONE;
+}
+
 PyMethodDef methods[] = {
     {"template", reinterpret_cast<PyCFunction>(template_func), METH_VARARGS | METH_KEYWORDS, ""},
+    {"viewport_drop", viewport_drop_func, METH_VARARGS, ""},
     {nullptr, nullptr, 0, nullptr},
 };
 
