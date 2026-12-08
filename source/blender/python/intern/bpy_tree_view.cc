@@ -41,6 +41,8 @@
  * it is registered again (Blender looks operators up by name).
  * `_bpy_tree_view.node_editor_drop(operator)`: the same for a row dropped in a node editor (the
  * operator finds the node under the drop itself).
+ * - `rename(id, new_name)`: rows can be renamed in place (double-click, F2), as Blender's own tree
+ *   views; it returns whether the row was renamed. `_bpy_tree_view.rename` says this Blender has it.
  * A row's label names it among its siblings (as a prim's name does): Blender matches the rows of
  * one draw with those of the last by it.
  */
@@ -242,6 +244,8 @@ class PyTreeItem : public ui::AbstractTreeViewItem {
   void build_row(ui::Layout &row) override;
   void on_collapse_change(bContext &C, bool is_collapsed) override;
   void on_activate(bContext &C) override;
+  bool supports_renaming() const override;
+  bool rename(const bContext &C, StringRefNull new_name) override;
   void build_context_menu(bContext &C, ui::Layout &column) const override;
 
   std::optional<bool> should_be_collapsed() const override
@@ -418,6 +422,24 @@ void PyTreeItem::on_activate(bContext &C)
   if (PyObject_HasAttrString(view_.delegate(), "activate")) {
     Py_XDECREF(PyObject_CallMethod(view_.delegate(), "activate", "s", id_.c_str()));
   }
+}
+
+bool PyTreeItem::supports_renaming() const
+{
+  const PyGILState_STATE gilstate = PyGILState_Ensure();
+  const bool supported = PyObject_HasAttrString(view_.delegate(), "rename");
+  PyGILState_Release(gilstate);
+  return supported;
+}
+
+bool PyTreeItem::rename(const bContext &C, StringRefNull new_name)
+{
+  const EventScope scope(const_cast<bContext &>(C));
+  PyObject *result = PyObject_CallMethod(
+      view_.delegate(), "rename", "ss", id_.c_str(), new_name.c_str());
+  const bool renamed = result != nullptr && PyObject_IsTrue(result) == 1;
+  Py_XDECREF(result);
+  return renamed;
 }
 
 void PyTreeItem::set_selected(const bool select)
@@ -641,6 +663,7 @@ PyObject *BPyInit_tree_view()
   if (mod != nullptr) {
     PyModule_AddObjectRef(mod, "multiselect", Py_True);
     PyModule_AddObjectRef(mod, "drag_drop", Py_True);
+    PyModule_AddObjectRef(mod, "rename", Py_True);
   }
   return mod;
 }
