@@ -27,6 +27,7 @@
 #  include "blender/light_linking.h"
 #  include "hydra/stage_scene.h"
 
+#  include "scene/instance.h"
 #  include "scene/light.h"
 #  include "scene/object.h"
 #  include "scene/scene.h"
@@ -169,7 +170,9 @@ static std::array<uint64_t, 2> light_memberships(blender::Depsgraph &b_depsgraph
 /* Each object of a proxy takes its empty's light and shadow sets (Blender's Light Linking of the empty); a prim with
  * rows of its own takes a set above Blender's, which each light reaches as its rows say (USD Nodes plan 34 > D3). As in
  * USD and Blender, any include makes a light reach only what it includes. Computed anew at each sync: Blender's sync
- * writes a light's sets again only when that light changed. */
+ * writes a light's sets again only when that light changed. Instance arrays' prototypes (outside scene->objects) take
+ * their sets too: the placements copy them from there when the arrays are expanded (plan 37 > D6: a PointInstancer
+ * inside a linked proxy stayed lit). */
 static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
                                     const PXR_NS::UsdStageRefPtr &stage,
                                     Scene *scene,
@@ -183,7 +186,18 @@ static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
   std::array<std::set<std::string>, 2> including; /* lights that include a prim */
   std::set<std::string> linked_lights;
   std::array<uint, 2> next = {1, 1}; /* the first sets Blender does not use */
-  for (Object *object : scene->objects) {
+  InstanceExpansion *expansion = InstanceExpansion::find(scene);
+  std::vector<Object *> objects(scene->objects.begin(), scene->objects.end());
+  std::set<const Object *> prototypes;
+  if (expansion) {
+    for (Object *prototype : expansion->prototype_objects()) {
+      if (prototype->name.string().compare(0, root.size(), root) == 0) {
+        objects.push_back(prototype);
+        prototypes.insert(prototype);
+      }
+    }
+  }
+  for (Object *object : objects) {
     const std::string &name = object->name.string();
     if (name.compare(0, root.size(), root) != 0) {
       other_objects.push_back(object);
@@ -242,7 +256,12 @@ static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
     object->set_receiver_light_set(sets[0]);
     object->set_blocker_shadow_set(sets[1]);
     if (object->is_modified()) {
-      object->tag_update(scene);
+      if (prototypes.count(object)) {
+        expansion->tag_update(scene); /* placed again from it, with its sets */
+      }
+      else {
+        object->tag_update(scene);
+      }
       changed = true;
     }
   }
