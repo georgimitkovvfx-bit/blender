@@ -8,6 +8,7 @@
  */
 
 #include "BKE_paint_types.hh"
+#include "DNA_space_enums.h"
 
 namespace blender {
 
@@ -38,6 +39,8 @@ struct AssetWeakReference;
  * Space-types that define their own "mode" (as returned by #WM_toolsystem_mode_from_spacetype).
  */
 #define WM_TOOLSYSTEM_SPACE_MASK_MODE_FROM_SPACE ((1 << SPACE_IMAGE) | (1 << SPACE_SEQ))
+/* USDNODES: masks test `1 << area->spacetype`: every space type must fit an int's bits. */
+static_assert(SPACE_TYPE_NUM <= 32, "space types are used as bits: 1 << spacetype");
 
 /**
  * Values that define a category of active tool.

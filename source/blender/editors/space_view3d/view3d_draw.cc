@@ -1625,7 +1625,7 @@ static void view3d_draw_view(const bContext *C, ARegion *region)
 bool ED_view3d_shading_has_own_engine(const View3DShading *shading)
 {
   /* USDNODES: see ED_view3d.hh. */
-  return shading->render_engine[0] && RE_engines_is_registered(shading->render_engine);
+  return shading->usd_render_engine[0] && RE_engines_is_registered(shading->usd_render_engine);
 }
 
 RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype, const View3D *v3d)
@@ -1637,11 +1637,11 @@ RenderEngineType *ED_view3d_engine_type(const Scene *scene, int drawtype, const 
    */
   /* USDNODES: the viewport's own engine (USD Nodes' USD mode, plan 29 > H). */
   if (v3d && drawtype == OB_RENDER && ED_view3d_shading_has_own_engine(&v3d->shading)) {
-    return RE_engines_find(v3d->shading.render_engine);
+    return RE_engines_find(v3d->shading.usd_render_engine);
   }
   /* USDNODES: a viewport kept Rendered for its own engine (file load), which is not registered (the add-on is off):
    * Blender's Workbench, not a full render with the scene's engine. */
-  if (v3d && drawtype == OB_RENDER && v3d->shading.render_engine[0]) {
+  if (v3d && drawtype == OB_RENDER && v3d->shading.usd_render_engine[0]) {
     return RE_engines_find(RE_engine_id_BLENDER_WORKBENCH);
   }
   RenderEngineType *type = RE_engines_find(scene->r.engine);

@@ -1213,8 +1213,10 @@ enum eSpace_Type : char {
   SPACE_STATUSBAR = 22,
   SPACE_SPREADSHEET = 23,
   SPACE_PROJECT = 24,
-  /* USDNODES: the USD Stage editor (editors/space_usd_stage). */
-  SPACE_USD_STAGE = 25
+  /* USDNODES: the USD Stage editor (editors/space_usd_stage). Not the next free number: .blend files
+   * store it, and Blender's own next editors take 25, 26… — a file of ours must never name one of
+   * theirs. Below 32: `1 << spacetype` masks (WM_toolsystem.hh). */
+  SPACE_USD_STAGE = 31
 
 #define SPACE_TYPE_NUM (SPACE_USD_STAGE + 1)
 };

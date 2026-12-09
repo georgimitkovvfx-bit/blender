@@ -300,7 +300,7 @@ static void view3d_exit(wmWindowManager * /*wm*/, ScrArea *area)
 }
 
 /* Rendered is heavy: a loaded or duplicated viewport shows Solid. USDNODES: a viewport drawn by its own engine (USD
- * mode, plan 29 > H) stays drawn by it — its look (#View3DShading.render_engine_shading) goes from Rendered to Solid
+ * mode, plan 29 > H) stays drawn by it — its look (#View3DShading.usd_render_engine_shading) goes from Rendered to Solid
  * instead; setting the type to Solid left it naming its engine while Blender drew it, until USD mode was turned off and
  * on again. */
 static void view3d_shading_not_rendered(View3DShading &shading)
@@ -308,12 +308,12 @@ static void view3d_shading_not_rendered(View3DShading &shading)
   if (shading.type != OB_RENDER) {
     return;
   }
-  if (shading.render_engine[0] == '\0') {
+  if (shading.usd_render_engine[0] == '\0') {
     shading.type = OB_SOLID;
     return;
   }
-  if (ELEM(shading.render_engine_shading, eDrawType(0), OB_RENDER)) {
-    shading.render_engine_shading = OB_SOLID;
+  if (ELEM(shading.usd_render_engine_shading, eDrawType(0), OB_RENDER)) {
+    shading.usd_render_engine_shading = OB_SOLID;
   }
 }
 
