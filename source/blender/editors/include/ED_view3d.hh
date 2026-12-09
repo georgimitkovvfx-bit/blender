@@ -1122,14 +1122,14 @@ void ED_view3D_mats_rv3d_free(RV3DMatrixStore *rv3d_mat);
 
 /**
  * USDNODES: whether \a shading belongs to a viewport drawn by its own render engine in every
- * shading (`View3DShading.render_engine`, a registered engine); its `type` is then always
- * #OB_RENDER and `render_engine_shading` is what its buttons show.
+ * shading (`View3DShading.usd_render_engine`, a registered engine); its `type` is then always
+ * #OB_RENDER and `usd_render_engine_shading` is what its buttons show.
  */
 bool ED_view3d_shading_has_own_engine(const View3DShading *shading);
 
 /**
  * The engine drawing a viewport of \a drawtype shading. USDNODES: with \a v3d, its Rendered shading's own engine
- * (`View3DShading.render_engine`) when it names a registered one.
+ * (`View3DShading.usd_render_engine`) when it names a registered one.
  */
 RenderEngineType *ED_view3d_engine_type(const Scene *scene,
                                         int drawtype,

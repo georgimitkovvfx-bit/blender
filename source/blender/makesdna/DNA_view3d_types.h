@@ -611,10 +611,11 @@ struct View3DShading {
   /** When to preview the compositor output in the viewport. */
   View3DShadingUseCompositor use_compositor = V3D_SHADING_USE_COMPOSITOR_DISABLED;
 
-  /** USDNODES: with an own #render_engine the viewport is always drawn as Rendered by it; this is
-   * the shading its buttons show and choose (the engine decides what each one looks like). Zero:
-   * Rendered. */
-  eDrawType render_engine_shading = eDrawType(0);
+  /** USDNODES: with an own #usd_render_engine the viewport is always drawn as Rendered by it; this
+   * is the shading its buttons show and choose (the engine decides what each one looks like). Zero:
+   * Rendered. The `usd_` prefix keeps the name stored in .blend files clear of any member Blender may
+   * add (files match members by name). */
+  eDrawType usd_render_engine_shading = eDrawType(0);
 
   char studio_light[/*FILE_MAXFILE*/ 256] = "";
   char lookdev_light[/*FILE_MAXFILE*/ 256] = "";
@@ -644,8 +645,9 @@ struct View3DShading {
   int render_pass = SCE_PASS_COMBINED;
   char aov_name[64] = "";
   /** USDNODES: the render engine drawing this viewport (#RenderEngineType.idname) in every shading,
-   * see #render_engine_shading; empty: Blender's own drawing and the scene's engine. */
-  char render_engine[/*BKE_ST_MAXNAME*/ 64] = "";
+   * see #usd_render_engine_shading; empty: Blender's own drawing and the scene's engine. Python:
+   * `View3DShading.render_engine`. */
+  char usd_render_engine[/*BKE_ST_MAXNAME*/ 64] = "";
 
   struct IDProperty *prop = nullptr;
   void *_pad2 = nullptr;
