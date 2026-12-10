@@ -245,9 +245,19 @@ void BlenderSync::sync_object_settings(Object *object,
   }
   object->set_lightgroup(ustring(lightgroup));
 
-  object->set_light_set_membership(BlenderLightLink::get_light_set_membership(&b_parent, b_ob));
+  uint64_t light_membership = BlenderLightLink::get_light_set_membership(&b_parent, b_ob);
+  uint64_t shadow_membership = BlenderLightLink::get_shadow_set_membership(&b_parent, b_ob);
+  /* USDNODES: the sets the USD proxies' prim links gave this light, while Blender's own are unchanged (D10). */
+  if (const auto it = proxy_link_memberships_.find(object->name.string());
+      it != proxy_link_memberships_.end() && it->second[0] == light_membership &&
+      it->second[1] == shadow_membership)
+  {
+    light_membership = it->second[2];
+    shadow_membership = it->second[3];
+  }
+  object->set_light_set_membership(light_membership);
   object->set_receiver_light_set(BlenderLightLink::get_receiver_light_set(&b_parent, b_ob));
-  object->set_shadow_set_membership(BlenderLightLink::get_shadow_set_membership(&b_parent, b_ob));
+  object->set_shadow_set_membership(shadow_membership);
   object->set_blocker_shadow_set(BlenderLightLink::get_blocker_shadow_set(&b_parent, b_ob));
 }
 

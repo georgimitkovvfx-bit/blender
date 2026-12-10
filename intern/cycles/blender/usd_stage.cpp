@@ -187,15 +187,19 @@ static std::array<uint64_t, 2> light_memberships(blender::Depsgraph &b_depsgraph
 
 /* Each object of a proxy takes its empty's light and shadow sets (Blender's Light Linking of the empty); a prim with
  * rows of its own takes a set above Blender's, which each light reaches as its rows say (USD Nodes plan 34 > D3). As in
- * USD and Blender, any include makes a light reach only what it includes. Computed anew at each sync: Blender's sync
- * writes a light's sets again only when that light changed. Instance arrays' prototypes (outside scene->objects) take
+ * USD and Blender, any include makes a light reach only what it includes. Computed anew at each sync; Blender's sync
+ * writes every light's own sets at every sync, so what a light gets here is kept in \a r_memberships for it to write
+ * instead (plan 37 > D10: the sets flipped, and the light tree was built anew at every viewport sync). Instance arrays'
+ * prototypes (outside scene->objects) take
  * their sets too: the placements copy them from there when the arrays are expanded (plan 37 > D6: a PointInstancer
  * inside a linked proxy stayed lit). */
 static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
                                     const PXR_NS::UsdStageRefPtr &stage,
                                     Scene *scene,
-                                    const bool had_links)
+                                    const bool had_links,
+                                    std::unordered_map<std::string, std::array<uint64_t, 4>> &r_memberships)
 {
+  r_memberships.clear();
   const std::string root = "/proxies/";
   std::unordered_map<std::string, PlacementLinks> placements;
   std::vector<std::pair<Object *, const PlacementLinks *>> proxy_objects;
@@ -292,6 +296,7 @@ static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
       continue;
     }
     std::array<uint64_t, 2> memberships = light_memberships(b_depsgraph, name);
+    const std::array<uint64_t, 2> blender_memberships = memberships;
     for (int kind = 0; kind < 2; kind++) {
       uint64_t &membership = memberships[kind];
       if (including[kind].count(name) && (membership & 1)) {
@@ -309,6 +314,7 @@ static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
     }
     light->set_light_set_membership(memberships[0]);
     light->set_shadow_set_membership(memberships[1]);
+    r_memberships[name] = {blender_memberships[0], blender_memberships[1], memberships[0], memberships[1]};
     if (light->is_modified()) {
       light->tag_update(scene);
       changed = true;
@@ -350,6 +356,7 @@ void BlenderSync::sync_usd_stage(blender::Depsgraph &b_depsgraph,
     if (usd_stage_ && usd_stage_->has_prim_links) {
       restore_light_links(b_depsgraph, scene);
     }
+    proxy_link_memberships_.clear();
     free_usd_stage();
     return;
   }
@@ -371,14 +378,18 @@ void BlenderSync::sync_usd_stage(blender::Depsgraph &b_depsgraph,
    * dropped instead and made anew from the layer on the next sync. */
   try {
     usd_stage_->stage_scene->sync(frame);
-    usd_stage_->has_prim_links = apply_proxy_light_links(
-        b_depsgraph, usd_stage_->stage_scene->stage(), scene, usd_stage_->has_prim_links);
+    usd_stage_->has_prim_links = apply_proxy_light_links(b_depsgraph,
+                                                         usd_stage_->stage_scene->stage(),
+                                                         scene,
+                                                         usd_stage_->has_prim_links,
+                                                         proxy_link_memberships_);
   }
   catch (const std::exception &error) {
     LOG_WARNING << "USD proxies: sync of " << identifier << " failed, made anew next sync: " << error.what();
     if (usd_stage_->has_prim_links) {
       restore_light_links(b_depsgraph, scene);
     }
+    proxy_link_memberships_.clear();
     free_usd_stage();
     return;
   }

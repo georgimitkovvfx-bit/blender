@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <array>
+#include <string>
+#include <unordered_map>
+
 #include "DNA_userdef_types.h"
 #include "RNA_types.hh"
 
@@ -285,6 +289,11 @@ class BlenderSync {
   Session *session_ = nullptr;
   /* USD proxies (usd_stage.cpp): the stage of the add-on's proxy layer in this scene, or null. */
   UsdStageSync *usd_stage_ = nullptr;
+  /* USD proxies: lights whose sets the proxies' prim links extend, by name — Blender's own light and shadow sets the
+   * pass started from, and what it wrote. Blender's sync writes a light's settings at every sync: with its own sets
+   * unchanged it writes the pass's, or the light flipped between the two and the light tree was built anew at every
+   * viewport sync (USD Nodes plan 37 > D10). */
+  std::unordered_map<std::string, std::array<uint64_t, 4>> proxy_link_memberships_;
   /* Geometry Nodes instances as instance arrays (instance_arrays.cpp, USD Nodes plan 32): the arrays and prototypes
    * made this sync, and the owners whose copies the object loop skips. */
   BlenderInstanceArrays *instance_arrays_ = nullptr;
