@@ -70,6 +70,9 @@ class RenderTaskDelegate {
   bool is_converged();
   virtual void set_viewport(pxr::GfVec4d const &viewport);
   virtual void add_aov(pxr::TfToken const &aov_key);
+  /* USDNODES: unbind every AOV but \a aovs and free its buffer (USD Nodes plan 37 > E6: bindings were only ever
+   * added — the id AOVs of one pick, a viewport AOV removed — and each costs the renderer per object). */
+  virtual void keep_aovs(pxr::TfTokenVector const &aovs);
   virtual void read_aov(pxr::TfToken const &aov_key, void *data);
   pxr::HdRenderBuffer *get_aov_buffer(pxr::TfToken const &aov_key);
   virtual void bind();
@@ -96,6 +99,8 @@ class GPURenderTaskDelegate : public RenderTaskDelegate {
 
   void set_viewport(pxr::GfVec4d const &viewport) override;
   void add_aov(pxr::TfToken const &aov_key) override;
+  /* Color and depth only, as textures: nothing to unbind. */
+  void keep_aovs(pxr::TfTokenVector const & /*aovs*/) override {}
   void read_aov(pxr::TfToken const &aov_key, void *data) override;
   void bind() override;
   void unbind() override;

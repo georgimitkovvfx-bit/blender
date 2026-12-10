@@ -98,7 +98,7 @@ static bool snap_use_backface_culling(const TransInfo *t)
   }
   if (v3d->shading.type == OB_RENDER &&
       (t->scene->display.shading.flag & V3D_SHADING_BACKFACE_CULLING) &&
-      BKE_scene_uses_blender_workbench(t->scene))
+      BKE_view3d_shading_uses_blender_workbench(t->scene, &v3d->shading))
   {
     return true;
   }

@@ -57,6 +57,9 @@ class StageTestEngine(bpy.types.HydraRenderEngine):
             _bpy_hydra.engine_stage_shares(self.engine_ptr, "test", case["shares"])
         if "time" in case:
             _bpy_hydra.engine_stage_time(self.engine_ptr, "test", case["time"])
+        if "replace_with" in case:  # another stage under the key, after the settings above
+            _bpy_hydra.engine_stage_set(self.engine_ptr, "test", case["replace_with"],
+                                        show_blender_scene=case.get("show", False))
         if case.get("remove"):
             _bpy_hydra.engine_stage_remove(self.engine_ptr, "test")
             _bpy_hydra.engine_update(self.engine_ptr, depsgraph, None)
@@ -122,6 +125,10 @@ def main():
     scene.frame_set(50)
     results["scene frame 50"] = (centre(id=stage_id), "empty")
     scene.frame_set(1)
+
+    # USD Nodes plan 37 > E11: a stage replaced under its key keeps what was set on it (here the time code).
+    other_id = cache.Insert(make_stage()).ToLongInt()
+    results["replaced: its time kept"] = (centre(id=stage_id, time=50.0, replace_with=other_id), "empty")
 
     try:
         _bpy_hydra.engine_stage_set(0, "x", 1, wrong=True)

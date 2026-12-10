@@ -2695,18 +2695,16 @@ static bool check_rendered_viewport_visible(Main *bmain)
   for (const wmWindow &window : wm->windows) {
     const bScreen *screen = BKE_workspace_active_screen_get(window.workspace_hook);
     Scene *scene = window.scene;
-    RenderEngineType *type = RE_engines_find(scene->r.engine);
-
-    if ((type->flag & RE_INTERNAL) || !type->render) {
-      continue;
-    }
 
     for (ScrArea &area : screen->areabase) {
       View3D *v3d = area.spacedata.first_as<View3D>();
-      if (area.spacetype != SPACE_VIEW3D) {
+      if (area.spacetype != SPACE_VIEW3D || v3d->shading.type != OB_RENDER) {
         continue;
       }
-      if (v3d->shading.type == OB_RENDER) {
+      /* USDNODES: the viewport's own engine, if it has one (USD Nodes plan 37 > E12). */
+      const RenderEngineType *type = RE_engines_find(
+          BKE_view3d_shading_engine_id(scene, &v3d->shading));
+      if (!(type->flag & RE_INTERNAL) && type->render) {
         return true;
       }
     }
@@ -3087,6 +3085,20 @@ bool BKE_scene_uses_blender_workbench(const Scene *scene)
 bool BKE_scene_uses_cycles(const Scene *scene)
 {
   return STREQ(scene->r.engine, RE_engine_id_CYCLES);
+}
+
+const char *BKE_view3d_shading_engine_id(const Scene *scene, const View3DShading *shading)
+{
+  if (shading && shading->type == OB_RENDER && shading->usd_render_engine[0]) {
+    return RE_engines_is_registered(shading->usd_render_engine) ? shading->usd_render_engine :
+                                                                  RE_engine_id_BLENDER_WORKBENCH;
+  }
+  return scene->r.engine;
+}
+
+bool BKE_view3d_shading_uses_blender_workbench(const Scene *scene, const View3DShading *shading)
+{
+  return STREQ(BKE_view3d_shading_engine_id(scene, shading), RE_engine_id_BLENDER_WORKBENCH);
 }
 
 bool BKE_scene_uses_shader_previews(const Scene *scene)

@@ -56,7 +56,7 @@ class ViewportEngine : public Engine {
   void notify_status(float progress, const std::string &info, const std::string &status) override;
 
  private:
-  void write_viewport_compositor_passes(GPURenderTaskDelegate *gpu_task);
+  void write_viewport_compositor_passes(int view_width, int view_height, const pxr::GfVec4i &border);
   /* USDNODES: Storm's images cleared before a frame (Vulkan; plan 37 > H13). False while they do not
    * exist yet. */
   bool clear_storm_aovs();

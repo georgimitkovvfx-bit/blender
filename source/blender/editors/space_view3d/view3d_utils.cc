@@ -136,7 +136,7 @@ bool ED_view3d_has_workbench_in_texture_color(const Scene *scene,
     }
   }
   else if (v3d->shading.type == OB_RENDER) {
-    if (BKE_scene_uses_blender_workbench(scene)) {
+    if (BKE_view3d_shading_uses_blender_workbench(scene, &v3d->shading)) {
       return scene->display.shading.color_type == V3D_SHADING_TEXTURE_COLOR;
     }
   }

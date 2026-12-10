@@ -86,6 +86,8 @@ class AbstractView {
   /** See #set_popup_keep_open(). */
   bool popup_keep_open_ = false;
   bool is_multiselect_supported_ = false;
+  /** USDNODES: see #allow_box_select(). */
+  bool is_box_select_supported_ = false;
 
  public:
   virtual ~AbstractView() = default;
@@ -164,6 +166,13 @@ class AbstractView {
   void clear_search_highlight();
   void allow_multiselect_items();
   bool is_multiselect_supported() const;
+  /**
+   * USDNODES (USD Nodes plan 37 > E14): `UI_OT_view_box_select` acts on this view. Opt-in: the
+   * operator has no undo of its own, and views that select several items for their own data (shape
+   * keys, a node tree's interface) push undo steps through their own operators.
+   */
+  void allow_box_select();
+  bool is_box_select_supported() const;
   virtual AbstractViewItem *find_active_or_visible_item() const = 0;
   virtual AbstractViewItem *navigate_left(AbstractViewItem *from) = 0;
   virtual AbstractViewItem *navigate_right(AbstractViewItem *from) = 0;

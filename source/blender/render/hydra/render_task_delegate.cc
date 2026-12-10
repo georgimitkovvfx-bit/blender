@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <algorithm>
+
 #include "render_task_delegate.hh"
 
 #ifdef WITH_OPENGL_BACKEND
@@ -195,6 +197,26 @@ void RenderTaskDelegate::add_aov(pxr::TfToken const &aov_key)
   dirty_task_params();
 
   CLOG_DEBUG(LOG_HYDRA_RENDER, "%s", aov_key.GetText());
+}
+
+void RenderTaskDelegate::keep_aovs(pxr::TfTokenVector const &aovs)
+{
+  auto &bindings = task_params_.aovBindings;
+  pxr::SdfPathVector removed;
+  for (auto it = bindings.begin(); it != bindings.end();) {
+    if (std::find(aovs.begin(), aovs.end(), it->aovName) != aovs.end()) {
+      ++it;
+      continue;
+    }
+    removed.push_back(it->renderBufferId);
+    buffer_descriptors_.erase(it->renderBufferId);
+    it = bindings.erase(it);
+  }
+  if (removed.empty()) {
+    return;
+  }
+  task_scene_index_->RemovePrims({removed.begin(), removed.end()});
+  dirty_task_params();
 }
 
 void RenderTaskDelegate::read_aov(pxr::TfToken const &aov_key, void *data)

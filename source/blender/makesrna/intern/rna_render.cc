@@ -10,6 +10,9 @@
 
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_screen_types.h"
+#include "DNA_space_types.h"
+#include "DNA_view3d_types.h"
 
 #include "BLI_path_utils.hh"
 
@@ -55,6 +58,7 @@ const EnumPropertyItem rna_enum_bake_pass_type_items[] = {
 #  include "BKE_appdir.hh"
 #  include "BKE_context.hh"
 #  include "BKE_image.hh"
+#  include "BKE_main.hh"
 #  include "BKE_report.hh"
 #  include "BKE_scene.hh"
 
@@ -332,6 +336,31 @@ static bool rna_RenderEngine_unregister(Main *bmain, StructRNA *type)
   return true;
 }
 
+/* USDNODES (USD Nodes plan 37 > E4): the viewports that name \a idname as their own engine are Rendered by it now
+ * that it is registered. Until then they were Blender's, and a shading button set their shading itself (a file
+ * opened with the engine's add-on off, Solid clicked): that becomes the look the engine shows, as when the engine
+ * is set (#rna_3DViewShading_render_engine_set). */
+static void rna_RenderEngine_own_viewports_restore(Main *bmain, const char *idname)
+{
+  if (bmain == nullptr) {
+    return;
+  }
+  for (bScreen &screen : bmain->screens) {
+    for (ScrArea &area : screen.areabase) {
+      for (SpaceLink &sl : area.spacedata) {
+        if (sl.spacetype != SPACE_VIEW3D) {
+          continue;
+        }
+        View3DShading &shading = reinterpret_cast<View3D &>(sl).shading;
+        if (STREQ(shading.usd_render_engine, idname) && shading.type != OB_RENDER) {
+          shading.usd_render_engine_shading = shading.type;
+          shading.type = OB_RENDER;
+        }
+      }
+    }
+  }
+}
+
 static StructRNA *rna_RenderEngine_register(Main *bmain,
                                             ReportList *reports,
                                             void *data,
@@ -414,6 +443,7 @@ static StructRNA *rna_RenderEngine_register(Main *bmain,
   et->update_custom_camera = (have_function[11]) ? engine_update_custom_camera : nullptr;
 
   RE_engines_register(et);
+  rna_RenderEngine_own_viewports_restore(bmain, et->idname);
 
   return et->rna_ext.srna;
 }

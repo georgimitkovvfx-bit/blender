@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <map>
+#include <optional>
+
 /* USDNODES: a USD stage kept by an add-on, imaged in the engine's render index (USD Nodes plan 29 ›
  * A, ADR 0085). The stage is not exported from the depsgraph and is never rebuilt: the add-on
  * edits it and USD's change notices update only what changed. */
@@ -35,6 +38,21 @@ class StageScene {
   pxr::HdSceneIndexBaseRefPtr final_scene_index_;
   bool draw_modes_;
   bool time_is_set_ = false;
+
+ public:
+  /** USDNODES: what was set, for a stage that replaces this one under the same key: lost before (USD Nodes plan 37
+   * > E11). */
+  struct State {
+    std::optional<pxr::GfMatrix4d> root_transform;
+    std::optional<double> time;
+    double scene_time = 0.0;
+    bool lights = true;
+    pxr::SdfPathVector selection;
+    std::map<pxr::SdfPath, double> shares;
+  };
+
+ private:
+  State state_;
 
  public:
   /** The stage's prims appear in the render index below `prefix`. Without `draw_modes` USD's model
@@ -79,6 +97,13 @@ class StageScene {
 
   /** UsdImaging queues the stage's change notices: this applies them, before each render. */
   void apply_pending_updates();
+
+  const State &state() const
+  {
+    return state_;
+  }
+  /** USDNODES: \a state set again (a replaced stage's). */
+  void set_state(const State &state);
 };
 
 }  // namespace blender::render::hydra

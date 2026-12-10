@@ -799,6 +799,14 @@ bool RE_bake_engine(Render *re,
   /* render */
   engine = re->engine;
 
+  /* USDNODES: as for a render (#RE_engine_render), a kept engine bakes only for its own type: after a render job with
+   * another engine, a bake reused it (USD Nodes plan 37 > E10). */
+  if (engine && engine->type != type) {
+    RE_engine_free(engine);
+    engine = nullptr;
+    re->engine = nullptr;
+  }
+
   if (!engine) {
     engine = RE_engine_create(type);
     re->engine = engine;

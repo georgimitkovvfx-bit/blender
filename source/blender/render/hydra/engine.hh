@@ -7,8 +7,11 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <string>
 
+#include <pxr/base/gf/vec2i.h>
+#include <pxr/base/gf/vec4i.h>
 #include <pxr/imaging/hd/driver.h>
 #include <pxr/imaging/hd/engine.h>
 #include <pxr/imaging/hd/pluginRenderDelegateUniqueHandle.h>
@@ -162,6 +165,16 @@ class Engine {
 
  protected:
   bool pick_ids_ = false;
+  /* USDNODES: the scene's frame at the last sync (#stage_set between syncs). */
+  double scene_time_ = 0.0;
+  bool has_scene_time_ = false;
+  /* USDNODES: when picking last asked for the id AOVs; unused for #PICK_IDS_IDLE_SECONDS they are dropped. */
+  double pick_ids_time_ = 0.0;
+  static constexpr double PICK_IDS_IDLE_SECONDS = 30.0;
+  /* USDNODES: the part of the view (x1, y1, x2, y2 in pixels of a `drawn_size_` view) the last image covers — a
+   * render border; the id AOVs cover only it (USD Nodes plan 37 > E8). Unset: the whole view. */
+  std::optional<pxr::GfVec4i> drawn_border_;
+  pxr::GfVec2i drawn_size_ = {0, 0};
 
  private:
   /* USDNODES: the hit at a pixel of the last image's id AOVs (render delegates other than Storm). */

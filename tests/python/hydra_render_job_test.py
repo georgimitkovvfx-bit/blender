@@ -51,6 +51,19 @@ OtherJobEngine = type("OtherJobEngine", (bpy.types.RenderEngine,), {
 """Another engine type (not a subclass: Blender would register the two as one)."""
 
 
+class BakeEngine(bpy.types.RenderEngine):
+    """Bakes, and tells which engine object did it (USD Nodes plan 37 > E10)."""
+    bl_idname = "USDNODES_RJ_BAKE_TEST"
+    bl_label = "Render Job Bake Test"
+    baked = []
+
+    def render(self, depsgraph):
+        pass
+
+    def bake(self, depsgraph, obj, pass_type, pass_filter, width, height):
+        BakeEngine.baked.append(self.bl_idname)
+
+
 class StormJobEngine(bpy.types.HydraRenderEngine):
     bl_idname = "USDNODES_RENDER_JOB_STORM_TEST"
     bl_label = "Render Job Storm Test"
@@ -138,6 +151,17 @@ def main():
     bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames="2",
                           view_layers="beauty, hero")
     results["several view layers"] = (sorted(FRAMES), [(2, "beauty"), (2, "hero")])
+    # USD Nodes plan 37 > E9: what does not read is an error, not another render.
+    for frames, layers, wanted in (("10-5", "", "runs backwards"), ("abc", "", "no frame or range"),
+                                   ("1-2000000", "", "no frame or range"), ("1", "nowhere", "no view layer")):
+        FRAMES.clear()
+        try:
+            bpy.ops.render.render(animation=True, engine=JobEngine.bl_idname, resolution=(8, 8), frames=frames,
+                                  view_layers=layers)
+            told = "rendered"
+        except RuntimeError as error:
+            told = wanted if wanted in str(error) else str(error)
+        results[f"frames {frames!r}, view layers {layers!r}: an error"] = ((told, list(FRAMES)), (wanted, []))
     results["an animation writes the scene's output"] = (sorted(os.listdir(folder))[:2], ["anim_0002.png",
                                                                                          "anim_0003.png"])
     for name in os.listdir(folder):
@@ -246,6 +270,28 @@ def main():
     scene.render.filepath = os.path.join(folder, "storm.png")
     bpy.ops.render.render(write_still=True, engine=StormJobEngine.bl_idname, resolution=(48, 24))
     results["Hydra at the job's size"] = (written_size(scene.render.filepath), (48, 24))
+
+    # USD Nodes plan 37 > E10: a bake after a kept job engine of another type bakes with its own engine.
+    bpy.utils.register_class(BakeEngine)
+    scene.render.engine = BakeEngine.bl_idname  # first: changing the scene's engine frees kept engines
+    bpy.ops.render.render(engine=JobEngine.bl_idname, resolution=(8, 8), persistent=True)
+    bpy.ops.mesh.primitive_plane_add()
+    plane = bpy.context.active_object
+    material = bpy.data.materials.new("baked")
+    plane.data.materials.append(material)
+    tree = material.node_tree
+    target = tree.nodes.new("ShaderNodeTexImage")
+    target.image = bpy.data.images.new("baked", 8, 8)
+    tree.nodes.active = target
+    BakeEngine.baked.clear()
+    try:
+        bpy.ops.object.bake(type="EMIT")
+    except RuntimeError as error:
+        print("bake:", error)
+    results["a bake after another engine's kept job: its own engine"] = (BakeEngine.baked, [BakeEngine.bl_idname])
+    scene.render.engine = "BLENDER_EEVEE"
+    _bpy_hydra.render_job_free(scene)
+    bpy.utils.unregister_class(BakeEngine)
 
     # An update that fails: the render goes on without a crash (a kept engine never uses a freed depsgraph).
     bpy.utils.register_class(FailingAfterSyncEngine)

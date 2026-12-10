@@ -26,6 +26,8 @@
 
 #include "BKE_context.hh"
 
+#include "BLI_time.hh"
+
 #include "GPU_context.hh"
 
 #include "DEG_depsgraph_query.hh"
@@ -170,8 +172,12 @@ void Engine::sync(Depsgraph *depsgraph, bContext *context)
 
   /* USDNODES: kept stages follow the scene's frame and take their edits; alone unless the add-on
    * asked for Blender's scene beside them. */
+  /* USDNODES: kept for a stage set between syncs, which must not read #scene_: a final render forgets it, a file
+   * load frees it (plan 37 > E11). */
+  scene_time_ = double(scene_->r.cfra) + double(scene_->r.subframe);
+  has_scene_time_ = true;
   for (auto &item : stages_) {
-    item.second->set_scene_time(double(scene_->r.cfra) + double(scene_->r.subframe));
+    item.second->set_scene_time(scene_time_);
     item.second->apply_pending_updates();
   }
   if (!show_blender_scene_) {
@@ -236,20 +242,28 @@ bool Engine::stage_set(const std::string &key,
   if (it == stages_.end() || it->second->stage() != stage ||
       it->second->draw_modes() != draw_modes)
   {
-    stages_.erase(key);
+    /* The old one goes first: two scene indices of one prefix must not be in the render index. */
+    std::optional<StageScene::State> kept;
+    if (it != stages_.end()) {
+      kept = it->second->state();
+      stages_.erase(it);
+    }
+    /* A valid identifier of the key, and the key's hash: "a-b" and "a_b" made one prefix (plan 37 > E11). */
     const pxr::SdfPath prefix = pxr::SdfPath::AbsoluteRootPath().AppendElementString(
-        pxr::TfMakeValidIdentifier("stage_" + key));
-    it = stages_
-             .emplace(key,
-                      std::make_unique<StageScene>(
-                          render_index_.get(), stage, prefix, draw_modes))
-             .first;
+        pxr::TfMakeValidIdentifier("stage_" + key) +
+        pxr::TfStringPrintf("_%08x", unsigned(std::hash<std::string>{}(key) & 0xffffffffu)));
+    std::unique_ptr<StageScene> made = std::make_unique<StageScene>(
+        render_index_.get(), stage, prefix, draw_modes);
+    if (kept) {
+      made->set_state(*kept);
+    }
+    else if (has_scene_time_) {
+      made->set_scene_time(scene_time_);
+    }
+    it = stages_.emplace(key, std::move(made)).first;
   }
   if (root_matrix) {
     it->second->set_root_transform(*root_matrix);
-  }
-  if (scene_ && depsgraph_) { /* USDNODES: only a synced scene (#FinalEngine::render forgets it) */
-    it->second->set_scene_time(double(scene_->r.cfra) + double(scene_->r.subframe));
   }
   show_blender_scene_ = show_blender_scene;
   if (!show_blender_scene_) {
@@ -345,6 +359,9 @@ bool Engine::pick(const pxr::GfMatrix4d &view,
   if (width < 1 || height < 1) {
     return false;
   }
+  if (pick_ids_) {
+    pick_ids_time_ = BLI_time_now_seconds();
+  }
   pxr::HdxPickHit hit;
   if (!pick_task_delegate_) {
     if (!pick_from_ids(x, y, width, height, hit)) {
@@ -408,6 +425,7 @@ bool Engine::pick_ids_enable()
   }
   const bool were = pick_ids_;
   pick_ids_ = true;
+  pick_ids_time_ = BLI_time_now_seconds();
   return were;
 }
 
@@ -423,12 +441,23 @@ bool Engine::pick_from_ids(const int x,
   {
     return false;
   }
-  /* The image may be smaller than the view (a render border, a resolution scale). */
+  /* The image covers the render border of the view it was drawn for, maybe at a lower resolution: a click outside
+   * the border hits nothing (USD Nodes plan 37 > E8: it hit what the border's pixels held). */
+  double left = 0.0, bottom = 0.0, right = width, top = height;
+  if (drawn_border_ && drawn_size_[0] == width && drawn_size_[1] == height) {
+    left = (*drawn_border_)[0];
+    bottom = (*drawn_border_)[1];
+    right = (*drawn_border_)[2];
+    top = (*drawn_border_)[3];
+  }
+  if (x < left || x >= right || y < bottom || y >= top) {
+    return false;
+  }
   const auto pixel = [&](pxr::HdRenderBuffer *buffer) {
     const size_t column = std::min(size_t(buffer->GetWidth() - 1),
-                                   size_t(double(x) / width * buffer->GetWidth()));
+                                   size_t((x - left) / (right - left) * buffer->GetWidth()));
     const size_t row = std::min(size_t(buffer->GetHeight() - 1),
-                                size_t(double(y) / height * buffer->GetHeight()));
+                                size_t((y - bottom) / (top - bottom) * buffer->GetHeight()));
     return row * buffer->GetWidth() + column;
   };
   const int prim_id = static_cast<const int32_t *>(prim_ids->Map())[pixel(prim_ids)];

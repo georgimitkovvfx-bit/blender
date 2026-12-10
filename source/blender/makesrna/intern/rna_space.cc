@@ -1607,7 +1607,7 @@ static void rna_3DViewShading_type_update(Main *bmain, Scene *scene, PointerRNA 
 
   View3DShading *shading = static_cast<View3DShading *>(ptr->data);
   if (shading->type == OB_MATERIAL ||
-      (shading->type == OB_RENDER && !BKE_scene_uses_blender_workbench(scene)))
+      (shading->type == OB_RENDER && !BKE_view3d_shading_uses_blender_workbench(scene, shading)))
   {
     /* When switching from workbench to render or material mode the geometry of any
      * active sculpt session needs to be recalculated. */

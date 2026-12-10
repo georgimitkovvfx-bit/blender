@@ -30,6 +30,7 @@ struct ToolSettings;
 struct TransformOrientation;
 struct TransformOrientationSlot;
 struct UnitSettings;
+struct View3DShading;
 struct ViewLayer;
 
 enum eSceneCopyMethod {
@@ -269,6 +270,13 @@ bool BKE_scene_use_spherical_stereo(Scene *scene);
 bool BKE_scene_uses_blender_eevee(const Scene *scene);
 bool BKE_scene_uses_blender_workbench(const Scene *scene);
 bool BKE_scene_uses_cycles(const Scene *scene);
+/**
+ * USDNODES (USD Nodes plan 37 > E12): the engine drawing a 3D viewport's Rendered \a shading — its own
+ * (`View3DShading.usd_render_engine`; Workbench while that is not registered, as #ED_view3d_engine_type
+ * draws it), else the scene's. Other shadings: the scene's, as before.
+ */
+const char *BKE_view3d_shading_engine_id(const Scene *scene, const View3DShading *shading);
+bool BKE_view3d_shading_uses_blender_workbench(const Scene *scene, const View3DShading *shading);
 
 bool BKE_scene_uses_shader_previews(const Scene *scene);
 

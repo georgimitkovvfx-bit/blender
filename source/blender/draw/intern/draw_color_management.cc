@@ -48,7 +48,7 @@ static eDRWColorManagementType drw_color_management_type_for_v3d(const Scene &sc
                                                                  const View3D &v3d)
 {
 
-  const bool use_workbench = BKE_scene_uses_blender_workbench(&scene);
+  const bool use_workbench = BKE_view3d_shading_uses_blender_workbench(&scene, &v3d.shading);
   const bool use_scene_lights = V3D_USES_SCENE_LIGHTS(&v3d);
   const bool use_scene_world = V3D_USES_SCENE_WORLD(&v3d);
 

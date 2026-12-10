@@ -3028,7 +3028,7 @@ static void UI_OT_view_item_select(wmOperatorType *ot)
 static bool view_box_select_poll(bContext *C)
 {
   const AbstractView *view = get_view_focused(C);
-  return view != nullptr && view->is_multiselect_supported();
+  return view != nullptr && view->is_box_select_supported();
 }
 
 static wmOperatorStatus view_box_select_invoke(bContext *C, wmOperator *op, const wmEvent *event)
@@ -3061,7 +3061,7 @@ static wmOperatorStatus view_box_select_exec(bContext *C, wmOperator *op)
         continue;
       }
       AbstractViewItem *item = static_cast<ButtonViewItem &>(but).view_item;
-      if (!item || !item->get_view().is_multiselect_supported() || !item->is_filtered_visible()) {
+      if (!item || !item->get_view().is_box_select_supported() || !item->is_filtered_visible()) {
         continue;
       }
       rctf rect;
@@ -3076,9 +3076,18 @@ static wmOperatorStatus view_box_select_exec(bContext *C, wmOperator *op)
   if (touched.is_empty() && sel_op != SEL_OP_SET) {
     return OPERATOR_CANCELLED;
   }
+  if (sel_op == SEL_OP_SET) {
+    /* A new selection clears every item of a touched view, also those scrolled away (they have no
+     * button): a delete or a drop that follows acts on the selection (USD Nodes plan 37 > E2). */
+    for (const AbstractView *view : touched) {
+      view->foreach_view_item([](AbstractViewItem &item) { item.set_selected(false); });
+    }
+  }
   for (auto [item, inside] : items) {
     if (sel_op == SEL_OP_SET && touched.contains(&item->get_view())) {
-      item->set_selected(inside);
+      if (inside) {
+        item->set_selected(true);
+      }
     }
     else if (inside && ELEM(sel_op, SEL_OP_ADD, SEL_OP_SUB)) {
       item->set_selected(sel_op == SEL_OP_ADD);

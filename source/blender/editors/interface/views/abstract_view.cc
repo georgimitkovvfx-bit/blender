@@ -263,6 +263,16 @@ bool AbstractView::is_multiselect_supported() const
 {
   return is_multiselect_supported_;
 }
+
+void AbstractView::allow_box_select()
+{
+  is_box_select_supported_ = true;
+}
+
+bool AbstractView::is_box_select_supported() const
+{
+  return is_multiselect_supported_ && is_box_select_supported_;
+}
 /** \} */
 
 }  // namespace blender::ui

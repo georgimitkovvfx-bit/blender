@@ -99,7 +99,11 @@ void report_error()
 }
 
 /* Python for a call that comes from an event, not from a script's draw: the lock, and Blender's
- * context as scripts find it. */
+ * context as scripts find it.
+ *
+ * A delegate's callback may free the row that calls it (a redraw from inside, an operator that rebuilds the
+ * region): each callback reads what it needs of its row before calling and touches nothing of it after, and the
+ * bound method keeps the delegate alive during the call (USD Nodes plan 37 > E13). */
 class EventScope {
  private:
   bContext *C_;
@@ -263,7 +267,9 @@ class PyTreeItem : public ui::AbstractTreeViewItem {
 
   std::optional<bool> should_be_selected() const override
   {
-    return selected_;
+    /* Blender keeps the active row selected: the delegate hears of it through set_selected() when it did not say
+     * so itself, rather than holding a selection the view does not show (USD Nodes plan 37 > E13). */
+    return active_ || selected_;
   }
 
   void set_selected(bool select) override;
@@ -288,6 +294,7 @@ class PyTreeView : public ui::AbstractTreeView {
     Py_INCREF(delegate_);
     if (PyObject_HasAttrString(delegate_, "set_selected")) {
       allow_multiselect_items();
+      allow_box_select();
     }
     drag_drop_ = PyObject_HasAttrString(delegate_, "drop") &&
                  PyObject_HasAttrString(delegate_, "drop_tooltip");
@@ -339,12 +346,23 @@ class PyTreeView : public ui::AbstractTreeView {
 
   void build_tree() override
   {
-    add_children(*this, "");
+    add_children(*this, "", 0);
   }
 
  private:
-  void add_children(ui::TreeViewItemContainer &parent, const char *parent_id)
+  /* Deeper than any real hierarchy: a delegate whose rows contain themselves (a row its own descendant, expanded)
+   * would recurse until the stack ends (USD Nodes plan 37 > E13). */
+  static constexpr int MAX_DEPTH = 256;
+
+  void add_children(ui::TreeViewItemContainer &parent, const char *parent_id, const int depth)
   {
+    if (depth >= MAX_DEPTH) {
+      PyErr_Format(PyExc_RecursionError,
+                   "tree view: rows nested deeper than %d (does a row contain itself?)",
+                   MAX_DEPTH);
+      report_error();
+      return;
+    }
     PyObject *children = PyObject_CallMethod(delegate_, "children", "s", parent_id);
     PyObject *rows = children ? PySequence_Fast(children, "children() must return a sequence") :
                                 nullptr;
@@ -375,11 +393,11 @@ class PyTreeView : public ui::AbstractTreeView {
           has_children != 0,
           expanded != 0,
           active != 0,
-          active != 0 || selected != 0);
+          selected != 0);
       if (has_children) {
         if (expanded) {
           /* `id` belongs to `rows`, which lives until this loop ends. */
-          add_children(item, id);
+          add_children(item, id, depth + 1);
         }
         else {
           item.add_tree_item<PlaceholderItem>();
@@ -398,6 +416,11 @@ void PyTreeItem::build_row(ui::Layout &row)
     return;
   }
   PyObject *layout = py_layout(view_.draw_context(), row);
+  if (layout == nullptr) {
+    report_error();
+    row.label(label_, ICON_ERROR);
+    return;
+  }
   PyObject *result = PyObject_CallMethod(delegate, "draw_row", "Os", layout, id_.c_str());
   if (result == nullptr) {
     report_error();
@@ -531,6 +554,10 @@ void PyTreeItem::build_context_menu(bContext &C, ui::Layout &column) const
   const EventScope scope(C);
   if (PyObject_HasAttrString(view_.delegate(), "context_menu")) {
     PyObject *layout = py_layout(&C, column);
+    if (layout == nullptr) {
+      report_error();
+      return;
+    }
     Py_XDECREF(PyObject_CallMethod(view_.delegate(), "context_menu", "Os", layout, id_.c_str()));
     Py_DECREF(layout);
   }
@@ -551,6 +578,17 @@ PyObject *template_func(PyObject * /*self*/, PyObject *args, PyObject *kwds)
                                    &delegate,
                                    &rows))
   {
+    return nullptr;
+  }
+  /* The view's state (scroll, height) is stored by name in a `uiViewStateLink::idname` (63 bytes): a longer name
+   * never finds its state, and a new one is saved with the file at every redraw; an empty one asserts (USD Nodes
+   * plan 37 > E1). */
+  const size_t name_length = strlen(name);
+  if (name_length == 0 || name_length >= sizeof(uiViewStateLink::idname)) {
+    PyErr_Format(PyExc_ValueError,
+                 "template: the name must be 1 to %d bytes, not %d",
+                 int(sizeof(uiViewStateLink::idname) - 1),
+                 int(name_length));
     return nullptr;
   }
   const PointerRNA *layout_ptr = pyrna_struct_as_ptr(pylayout, RNA_UILayout);

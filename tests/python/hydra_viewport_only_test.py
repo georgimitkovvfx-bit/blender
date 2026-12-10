@@ -85,8 +85,14 @@ def main():
         loaded = screen.areas[own_key[1]].spaces[0].shading
         results["on load: the viewport keeps its own engine"] = (loaded.render_engine, only.bl_idname)
         results["on load: its Rendered look is Solid"] = (loaded.type, "SOLID")
+        # USD Nodes plan 37 > E4: the engine's add-on off, a shading button clicked (the viewport is Blender's then),
+        # the add-on on again: the viewport is its engine's, the clicked shading the look it shows.
+        bpy.utils.unregister_class(only)
+        loaded.type = "WIREFRAME"
+        bpy.utils.register_class(only)
+        results["the engine back: the clicked shading is its look"] = (loaded.type, "WIREFRAME")
         loaded.render_engine = ""
-        results["and Solid once the engine is gone"] = (loaded.type, "SOLID")
+        results["and that shading once the engine is gone"] = (loaded.type, "WIREFRAME")
     bpy.utils.unregister_class(only)
 
     failed = {name: result for name, result in results.items() if result[0] != result[1]}

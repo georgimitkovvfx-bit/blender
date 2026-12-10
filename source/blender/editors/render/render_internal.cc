@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <string>
 
 #include "MEM_guardedalloc.h"
 
@@ -149,6 +152,72 @@ static bool render_operator_has_custom_frame_range(wmOperator *render_operator)
 
 static RenderJobOverride render_job_override_get(wmOperator *op);
 
+/* USDNODES: more frames than any shot; a longer list is a typing error, not a render (USD Nodes plan 37 > E9). */
+static constexpr int RENDER_JOB_FRAMES_MAX = 100000;
+
+/* USDNODES: an integer, the whole of `text`, in Blender's frame range. */
+static std::optional<int> render_job_frame_parse(const std::string &text)
+{
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  char *end = nullptr;
+  const long value = std::strtol(text.c_str(), &end, 10);
+  if (end != text.c_str() + text.size() || value < MINAFRAME || value > MAXFRAME) {
+    return std::nullopt;
+  }
+  return int(value);
+}
+
+static Vector<std::string> render_job_list_split(const std::string &text);
+
+/* USDNODES: the frames of a `frames` text ("1001-1010,1020") in order, each once; "" when it reads, else what is
+ * wrong with it. "10-5" (backwards), "abc" (not a number) and frames outside Blender's range are errors: they
+ * rendered the scene's range, frame 0, a clamped frame (USD Nodes plan 37 > E9). */
+static std::string render_job_frames(const std::string &text, Vector<int> &r_frames)
+{
+  Set<int> seen;
+  for (const std::string &item : render_job_list_split(text)) {
+    const size_t dash = item.find('-', 1); /* a leading '-' is a negative frame */
+    const std::optional<int> first = render_job_frame_parse(item.substr(0, dash));
+    const std::optional<int> last = dash == std::string::npos ? first :
+                                                                render_job_frame_parse(item.substr(dash + 1));
+    if (!first || !last) {
+      return "Frames: \"" + item + "\" is no frame or range (1001, 1001-1010, frames " + std::to_string(MINAFRAME) +
+             " to " + std::to_string(MAXFRAME) + ")";
+    }
+    if (*last < *first) {
+      return "Frames: \"" + item + "\" runs backwards";
+    }
+    if (int64_t(r_frames.size()) + (int64_t(*last) - *first) >= RENDER_JOB_FRAMES_MAX) {
+      return "Frames: more than " + std::to_string(RENDER_JOB_FRAMES_MAX) + " frames";
+    }
+    for (int frame = *first; frame <= *last; frame++) {
+      if (seen.add(frame)) {
+        r_frames.append(frame);
+      }
+    }
+  }
+  return "";
+}
+
+/* USDNODES: what makes the operator's job settings unusable for `scene`, or "" (USD Nodes plan 37 > E9): a frames
+ * text that does not read, view layers naming none of the scene's (an empty result, no error). */
+static std::string render_job_problem(wmOperator *op, const Scene *scene)
+{
+  Vector<int> frames;
+  std::string problem = render_job_frames(RNA_string_get(op->ptr, "frames"), frames);
+  if (!problem.empty()) {
+    return problem;
+  }
+  for (const std::string &name : render_job_list_split(RNA_string_get(op->ptr, "view_layers"))) {
+    if (!BLI_findstring(&scene->view_layers, name.c_str(), offsetof(ViewLayer, name))) {
+      return "View layers: the scene has no view layer \"" + name + "\"";
+    }
+  }
+  return "";
+}
+
 /* USDNODES: the non-empty, trimmed items of a comma separated list. */
 static Vector<std::string> render_job_list_split(const std::string &text)
 {
@@ -208,20 +277,8 @@ static RenderJobOverride render_job_override_get(wmOperator *op)
   if (job.resolution[0] <= 0 || job.resolution[1] <= 0) {
     job.resolution[0] = job.resolution[1] = 0;
   }
-  /* `frames`: "1001-1010,1020" (USD Nodes plan 33 > C3); a frame once, within Blender's range. */
-  Set<int> seen_frames;
-  for (const std::string &text : render_job_list_split(RNA_string_get(op->ptr, "frames"))) {
-    const size_t dash = text.find('-', 1); /* a leading '-' is a negative frame */
-    const int first = std::clamp(std::atoi(text.substr(0, dash).c_str()), MINAFRAME, MAXFRAME);
-    const int last = dash == std::string::npos ?
-                         first :
-                         std::clamp(std::atoi(text.substr(dash + 1).c_str()), MINAFRAME, MAXFRAME);
-    for (int frame = first; frame <= last; frame++) {
-      if (seen_frames.add(frame)) {
-        job.frames.append(frame);
-      }
-    }
-  }
+  /* `frames`: "1001-1010,1020" (USD Nodes plan 33 > C3); a frame once. Checked by #render_job_problem first. */
+  render_job_frames(RNA_string_get(op->ptr, "frames"), job.frames);
   job.write_output = RNA_boolean_get(op->ptr, "write_output");
   job.persistent = RNA_boolean_get(op->ptr, "persistent");
   job.output = RNA_string_get(op->ptr, "output");
@@ -337,6 +394,11 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
   }
 
   if (!RE_disable_save_output_allowed(is_animation, *scene, op->reports)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  if (const std::string problem = render_job_problem(op, scene); !problem.empty()) {
+    BKE_report(op->reports, RPT_ERROR, problem.c_str());
     return OPERATOR_CANCELLED;
   }
 
@@ -940,6 +1002,11 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
     BKE_report(op->reports,
                RPT_ERROR,
                use_sequencer_scene ? "No sequencer scene to render" : "No scene to render");
+    return OPERATOR_CANCELLED;
+  }
+
+  if (const std::string problem = render_job_problem(op, scene); !problem.empty()) {
+    BKE_report(op->reports, RPT_ERROR, problem.c_str());
     return OPERATOR_CANCELLED;
   }
 

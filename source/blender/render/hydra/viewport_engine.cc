@@ -25,6 +25,7 @@
 #include "BLI_timecode.hh"
 
 #include "BKE_camera.h"
+#include "BKE_compositor.hh"
 #include "BKE_context.hh"
 
 #include "GPU_context.hh"
@@ -341,6 +342,8 @@ void ViewportEngine::render()
   if (view_settings.width() * view_settings.height() == 0) {
     return;
   };
+  drawn_size_ = pxr::GfVec2i(view_settings.screen_width, view_settings.screen_height);
+  drawn_border_ = view_settings.border;
 
   free_camera_delegate_->SetCamera(view_settings.camera);
 
@@ -350,17 +353,32 @@ void ViewportEngine::render()
     light_tasks_delegate_->set_viewport(viewport);
   }
 
-  render_task_delegate_->add_aov(pxr::HdAovTokens->color);
-  render_task_delegate_->add_aov(pxr::HdAovTokens->depth);
+  /* USDNODES: the AOVs this draw needs, and no others (USD Nodes plan 37 > E6). */
+  pxr::TfTokenVector aovs = {pxr::HdAovTokens->color, pxr::HdAovTokens->depth};
+  if (pick_ids_ && BLI_time_now_seconds() - pick_ids_time_ > PICK_IDS_IDLE_SECONDS) {
+    pick_ids_ = false; /* the next pick asks for them again, as the first did */
+  }
   if (!pick_task_delegate_ && pick_ids_ && !stages_.empty()) {
     /* USDNODES: render delegates without Storm's pick task are picked from their id AOVs, once a
      * pick has asked for them (#Engine::pick_ids_enable). */
-    render_task_delegate_->add_aov(pxr::HdAovTokens->primId);
-    render_task_delegate_->add_aov(pxr::HdAovTokens->instanceId);
+    aovs.push_back(pxr::HdAovTokens->primId);
+    aovs.push_back(pxr::HdAovTokens->instanceId);
   }
-
-  /* USDNODES: the AOVs the viewport compositor reads (USD Nodes plan 33 > E2). */
-  for (const auto &[pass_name, aov] : viewport_aovs_) {
+  /* USDNODES: the AOVs the viewport compositor reads (USD Nodes plan 33 > E2) — while it runs, and from a
+   * renderer's buffers: Storm on OpenGL draws into two textures, color and depth, and has no others (it logged
+   * "Invalid AOV" at every frame, plan 37 > E5). */
+  const View3D *v3d = CTX_wm_view3d(context_);
+  const RegionView3D *rv3d = CTX_wm_region_view3d(context_);
+  const bool compositing = v3d && rv3d && !viewport_aovs_.is_empty() &&
+                           !dynamic_cast<GPURenderTaskDelegate *>(render_task_delegate_.get()) &&
+                           bke::compositor::is_viewport_compositor_enabled(*v3d, *rv3d);
+  if (compositing) {
+    for (const auto &[pass_name, aov] : viewport_aovs_) {
+      aovs.push_back(aov);
+    }
+  }
+  render_task_delegate_->keep_aovs(aovs);
+  for (const pxr::TfToken &aov : aovs) {
     render_task_delegate_->add_aov(aov);
   }
 
@@ -430,7 +448,9 @@ void ViewportEngine::render()
 
   GPU_shader_unbind();
 
-  write_viewport_compositor_passes(gpu_task);
+  if (compositing) {
+    write_viewport_compositor_passes(view_settings.screen_width, view_settings.screen_height, view_settings.border);
+  }
 
   if (renderer_percent_done() == 0.0f) {
     time_begin_ = BLI_time_now_seconds();
@@ -455,22 +475,13 @@ void ViewportEngine::render()
 }
 
 /* USDNODES: each AOV the viewport compositor reads into its pass texture (USD Nodes plan 33 > E2), as
- * EEVEE fills them: Storm's AOV textures copied on the GPU, another delegate's buffers uploaded as
- * floats (RGB as RGBA). */
-void ViewportEngine::write_viewport_compositor_passes(GPURenderTaskDelegate *gpu_task)
+ * EEVEE fills them: a renderer's buffers uploaded as floats (RGB as RGBA), at the size of the view — a render
+ * border's image placed where it is drawn, the rest empty (plan 37 > E5: the passes were the border's size). */
+void ViewportEngine::write_viewport_compositor_passes(const int view_width,
+                                                      const int view_height,
+                                                      const pxr::GfVec4i &border)
 {
   for (const auto &[pass_name, aov] : viewport_aovs_) {
-    draw::TextureFromPool &pass = DRW_viewport_pass_texture_get(pass_name.c_str());
-    if (gpu_task) {
-      gpu::Texture *source = gpu_task->get_aov_texture(aov);
-      if (source == nullptr) {
-        continue;
-      }
-      pass.acquire_2d(int2(GPU_texture_width(source), GPU_texture_height(source)),
-                      GPU_texture_format(source));
-      GPU_texture_copy(pass, source);
-      continue;
-    }
     pxr::HdRenderBuffer *buffer = render_task_delegate_->get_aov_buffer(aov);
     if (buffer == nullptr || buffer->GetWidth() == 0 || buffer->GetHeight() == 0) {
       continue;
@@ -478,29 +489,34 @@ void ViewportEngine::write_viewport_compositor_passes(GPURenderTaskDelegate *gpu
     const int width = int(buffer->GetWidth());
     const int height = int(buffer->GetHeight());
     const int channels = int(pxr::HdGetComponentCount(buffer->GetFormat()));
-    Vector<float> data(width * height * channels);
+    Vector<float> data(int64_t(width) * height * channels);
     render_task_delegate_->read_aov(aov, data.data());
-    gpu::TextureFormat format = gpu::TextureFormat::SFLOAT_32;
-    Vector<float> rgba;
-    const float *pixels = data.data();
-    if (channels == 2) {
-      format = gpu::TextureFormat::SFLOAT_32_32;
-    }
-    else if (channels >= 3) {
-      format = gpu::TextureFormat::SFLOAT_32_32_32_32;
-      if (channels == 3) {
-        rgba.resize(width * height * 4);
-        for (int64_t i = 0; i < int64_t(width) * height; i++) {
-          rgba[i * 4 + 0] = data[i * 3 + 0];
-          rgba[i * 4 + 1] = data[i * 3 + 1];
-          rgba[i * 4 + 2] = data[i * 3 + 2];
-          rgba[i * 4 + 3] = 1.0f;
+    const int out_channels = channels >= 3 ? 4 : channels;
+    const gpu::TextureFormat format = out_channels == 4 ? gpu::TextureFormat::SFLOAT_32_32_32_32 :
+                                      out_channels == 2 ? gpu::TextureFormat::SFLOAT_32_32 :
+                                                          gpu::TextureFormat::SFLOAT_32;
+    /* The buffer may be smaller than the border (a resolution scale): its pixels spread over it. */
+    const int x0 = border[0], y0 = border[1];
+    const int border_width = std::max(1, border[2] - border[0]);
+    const int border_height = std::max(1, border[3] - border[1]);
+    Vector<float> pixels(int64_t(view_width) * view_height * out_channels, 0.0f);
+    for (int row = 0; row < border_height && y0 + row < view_height; row++) {
+      const int source_row = std::min(height - 1, row * height / border_height);
+      for (int column = 0; column < border_width && x0 + column < view_width; column++) {
+        const int source_column = std::min(width - 1, column * width / border_width);
+        const float *in = &data[(int64_t(source_row) * width + source_column) * channels];
+        float *out = &pixels[(int64_t(y0 + row) * view_width + x0 + column) * out_channels];
+        for (int c = 0; c < std::min(channels, out_channels); c++) {
+          out[c] = in[c];
         }
-        pixels = rgba.data();
+        if (channels == 3) {
+          out[3] = 1.0f;
+        }
       }
     }
-    pass.acquire_2d(int2(width, height), format);
-    GPU_texture_update(pass, GPU_DATA_FLOAT, pixels);
+    draw::TextureFromPool &pass = DRW_viewport_pass_texture_get(pass_name.c_str());
+    pass.acquire_2d(int2(view_width, view_height), format);
+    GPU_texture_update(pass, GPU_DATA_FLOAT, pixels.data());
   }
 }
 

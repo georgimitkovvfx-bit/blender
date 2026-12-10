@@ -2582,7 +2582,9 @@ bool ED_view3d_has_depth_buffer_updated(const Depsgraph *depsgraph, const View3D
    * Even when updated by an engine, the depth buffer can still be cleared by drawing callbacks and
    * by the GPU_select API used by gizmos.
    * Check #GPU_clear_depth to track when the depth buffer is cleared. */
-  const char *engine_name = DEG_get_evaluated_scene(depsgraph)->r.engine;
+  /* USDNODES: the viewport's own engine, if it has one (USD Nodes plan 37 > E12). */
+  const char *engine_name = BKE_view3d_shading_engine_id(DEG_get_evaluated_scene(depsgraph),
+                                                         &v3d->shading);
   RenderEngineType *engine_type = RE_engines_find(engine_name);
 
   bool is_viewport_wire_no_xray = v3d->shading.type < OB_SOLID && !XRAY_ENABLED(v3d);

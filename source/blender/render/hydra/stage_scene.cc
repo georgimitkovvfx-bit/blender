@@ -50,6 +50,7 @@ StageScene::~StageScene()
 
 void StageScene::set_root_transform(const pxr::GfMatrix4d &matrix)
 {
+  state_.root_transform = matrix;
   if (root_overrides_) {
     root_overrides_->SetRootTransform(matrix);
   }
@@ -58,11 +59,13 @@ void StageScene::set_root_transform(const pxr::GfMatrix4d &matrix)
 void StageScene::set_time(const double time_code)
 {
   time_is_set_ = true;
+  state_.time = time_code;
   stage_scene_index_->SetTime(pxr::UsdTimeCode(time_code));
 }
 
 void StageScene::set_scene_time(const double time_code)
 {
+  state_.scene_time = time_code;
   if (!time_is_set_) {
     stage_scene_index_->SetTime(pxr::UsdTimeCode(time_code));
   }
@@ -70,11 +73,13 @@ void StageScene::set_scene_time(const double time_code)
 
 void StageScene::set_lights(const bool enabled)
 {
+  state_.lights = enabled;
   light_pruning_->SetEnabled(!enabled);
 }
 
 void StageScene::set_selection(const pxr::SdfPathVector &paths)
 {
+  state_.selection = paths;
   if (!selection_scene_index_) {
     return;
   }
@@ -86,6 +91,7 @@ void StageScene::set_selection(const pxr::SdfPathVector &paths)
 
 void StageScene::set_shares(const std::map<pxr::SdfPath, double> &shares)
 {
+  state_.shares = shares;
   if (samples_) {
     samples_->set_shares(shares);
   }
@@ -94,6 +100,24 @@ void StageScene::set_shares(const std::map<pxr::SdfPath, double> &shares)
 void StageScene::apply_pending_updates()
 {
   stage_scene_index_->ApplyPendingUpdates();
+}
+
+void StageScene::set_state(const State &state)
+{
+  if (state.root_transform) {
+    set_root_transform(*state.root_transform);
+  }
+  set_scene_time(state.scene_time);
+  if (state.time) {
+    set_time(*state.time);
+  }
+  set_lights(state.lights);
+  if (!state.selection.empty()) {
+    set_selection(state.selection);
+  }
+  if (!state.shares.empty()) {
+    set_shares(state.shares);
+  }
 }
 
 }  // namespace blender::render::hydra
