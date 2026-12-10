@@ -135,6 +135,24 @@ static std::vector<PrimLink> prim_links(const PXR_NS::UsdPrim &prim)
   return rows;
 }
 
+/* `prim` as the proxy's asset has it: UsdImaging re-roots each PointInstancer prototype below a prim of its own,
+ * `<prototype>/ForInstancer<hash>/…`, which no row can name (USD Nodes plan 37 > F9: links into a Geometry Nodes
+ * scatter of proxies, or below an instancer inside a proxy, reached nothing). */
+static std::string asset_path(const std::string &prim)
+{
+  const std::string marker = "/ForInstancer";
+  std::string path;
+  size_t start = 0;
+  while (start < prim.size()) {
+    const size_t end = std::min(prim.find('/', start + 1), prim.size());
+    if (prim.compare(start, marker.size(), marker) != 0) {
+      path.append(prim, start, end - start);
+    }
+    start = end;
+  }
+  return path;
+}
+
 /* The state of each light's deepest row over `prim`, of one kind: what differs from the whole proxy. */
 static std::map<std::string, bool> prim_states(const std::vector<PrimLink> &rows,
                                                const std::string &prim,
@@ -237,7 +255,7 @@ static bool apply_proxy_light_links(blender::Depsgraph &b_depsgraph,
     const size_t below = name.find('/', root.size());
     uint sets[2] = {links->sets[0], links->sets[1]};
     for (int kind = 0; kind < 2 && !links->rows.empty() && below != std::string::npos; kind++) {
-      std::map<std::string, bool> states = prim_states(links->rows, name.substr(below), kind == 1);
+      std::map<std::string, bool> states = prim_states(links->rows, asset_path(name.substr(below)), kind == 1);
       if (states.empty()) {
         continue;
       }
